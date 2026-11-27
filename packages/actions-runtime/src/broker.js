@@ -1240,6 +1240,12 @@ export function createBroker({
     try { return attachmentRefsOf(activityDef, envelope); } catch (_) { return null; }
   }
 
+  function nativeHoldsRow(row) {
+    const key = row.envelope?.idempotencyKey;
+    if (typeof attachmentStore?.transport !== 'function' || typeof key !== 'string' || !key || !row.envelope?.activity) return false;
+    try { return !!attachmentStore.transport({ sourceMpId: row.sourceMpId, activity: row.envelope.activity, idempotencyKey: key }); } catch (_) { return false; }
+  }
+
   const rowTenantOf = (row) => row?.owner?.tenantId ?? row?.envelope?.identity?.tenantId;
 
   function otherRowsOfWrite(sourceMpId, activity, idempotencyKey, rowId = null, tenantId = null) {
@@ -2127,6 +2133,8 @@ export function createBroker({
             }
             continue;
           }
+          // A write whose send native holds is left to native: it neither replays nor holds up the rows after it.
+          if (nativeHoldsRow(row)) continue;
           const waitMs = (resendFailures.get(envelope?.idempotencyKey)?.dueAt || 0) - now();
           if (waitMs > 0) {
             wakeDrainIn(waitMs);

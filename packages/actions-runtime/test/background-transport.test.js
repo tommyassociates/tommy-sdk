@@ -143,6 +143,19 @@ describe('a write whose send native holds (A8)', () => {
     expect(broker.queuedWrites('documents')[0]).toMatchObject({ state: 'sending', transport: null, retryAt: null, throttled: false });
   });
 
+  it('a row native holds is not replayed and does not hold up the rows after it', async () => {
+    const { broker, invoke, attachments, serverInvoke } = await page();
+    attachments.keep('a-1', 'documents');
+    await invoke('k-1', [fileRef('a-1')]);
+    await invoke('k-2', []);
+    attachments.hold(KEY('k-1'));
+    broker.setOnline(true);
+    await broker.drainOfflineQueue();
+    expect(serverInvoke).toHaveBeenCalledTimes(1);
+    expect(serverInvoke.mock.calls[0][0].idempotencyKey).toBe('k-2');
+    expect(broker.queuedWrites('documents')).toMatchObject([{ state: 'sending', transport: 'background' }]);
+  });
+
   it('an aged file row native held is expired by the drain, never replayed, its names kept and transport null', async () => {
     const clock = { t: 1_000_000 };
     const queue = createDurableQueue({ storage: null, held: new Set(), now: () => clock.t });
@@ -151,7 +164,6 @@ describe('a write whose send native holds (A8)', () => {
     await invoke('k-1', [fileRef('a-1')]);
     attachments.hold(KEY('k-1'));
     clock.t += 7 * DAY;
-    attachments.native.clear();
     broker.setOnline(true);
     await broker.drainOfflineQueue();
     expect(serverInvoke).not.toHaveBeenCalled();
