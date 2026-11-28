@@ -568,17 +568,12 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
             return (cut === -1 ? rest : rest.slice(0, cut)) <= upper;
           };
           const entries = [];
-          let after = input.afterKey ?? start;
-          let exhausted = false;
-          while (entries.length <= input.limit && !exhausted) {
-            const page = await tx.scan('rows', prefix(handle.owner, handle.namespace, store.generation, dateIndex ? DATE_INDEX : INDEX), { after, limit: SCAN + 1 });
-            for (const entry of page.slice(0, SCAN)) {
-              if (!within(entry.key[4])) { exhausted = true; break; }
-              entries.push(entry);
-              if (entries.length > input.limit) break;
-            }
-            if (page.length <= SCAN) exhausted = true;
-            else after = page[SCAN - 1].key[4];
+          const page = await tx.scan('rows', prefix(handle.owner, handle.namespace, store.generation, dateIndex ? DATE_INDEX : INDEX), {
+            after: input.afterKey ?? start, limit: input.limit + 1,
+          });
+          for (const entry of page) {
+            if (!within(entry.key[4])) break;
+            entries.push(entry);
           }
           const metadata = await getMany(tx, 'rows', entries.map((entry) => rowKey(handle.owner, handle.namespace, store.generation, META, entry.target)));
           const ordered = entries.map((entry, index) => metadata[index] && { ...metadata[index], cursor: entry.key[4] });

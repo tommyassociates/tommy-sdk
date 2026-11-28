@@ -9,8 +9,8 @@ import { HOST_STORE_FEATURES } from '../src/host-store/protocol.js';
 import { DATABASES, identity, createChannelBus } from './helpers/host-databases.js';
 
 const SELECTOR = { authorityOrigin: 'https://api.example.test', viewerId: '7' };
-const dateTestDatabases = [];
-afterAll(async () => { await Promise.all(dateTestDatabases.map(database => database.close())); });
+const testDatabases = [];
+afterAll(async () => { await Promise.all(testDatabases.map(database => database.close())); });
 function openInput({
   storeName = 'chats.rows', policy = 'cache', schemaVersion = 1, indexes, dateIndexes, limits = {}, who = identity(), schemaFingerprint,
 } = {}) {
@@ -58,6 +58,32 @@ async function setup(create) {
 }
 
 describe.each(DATABASES)('host store collections on %s', (_name, create) => {
+  it('bounds an index read to the requested page and its continuation witness', async () => {
+    const scans = [];
+    const { open, database } = await setup(() => {
+      const db = create();
+      return { ...db, transaction: (mode, work) => db.transaction(mode, tx => work({
+        ...tx,
+        async scan(table, prefix, options) {
+          const rows = await tx.scan(table, prefix, options);
+          if (table === 'rows' && prefix[3] === 'x') scans.push(rows.length);
+          return rows;
+        },
+      })) };
+    });
+    const store = await open({ storeName: 'workforce.members', indexes: { byUserId: 'user_id' } });
+    testDatabases.push(database);
+    await store.put(Array.from({ length: 90 }, (_, id) => ({ id, user_id: Math.floor(id / 2) })));
+    const find = afterKey => store.query({ index: 'byUserId', equals: [1], limit: 1, ...(afterKey && { afterKey }) });
+    const first = await find();
+    expect(first.rows.map(row => row.value.id)).toEqual([2]);
+    expect(first.nextKey).toBeTruthy();
+    const second = await find(first.nextKey);
+    expect(second.rows.map(row => row.value.id)).toEqual([3]);
+    expect(second.nextKey).toBeNull();
+    expect(Math.max(...scans)).toBeLessThanOrEqual(2);
+  });
+
   it('proves whole-read bounds only while committed counts cover visible rows', async () => {
     const { port, open, tick } = await setup(create);
     const store = await open({ limits: { maxAgeMs: 100, evict: 'lru' } });
@@ -132,7 +158,7 @@ describe.each(DATABASES)('host store collections on %s', (_name, create) => {
         })),
       };
     });
-    dateTestDatabases.push(database);
+    testDatabases.push(database);
     const store = await open({ storeName: 'workforce.shifts', dateIndexes: { byStart: 'start_at' } });
     const shift = { id: 1, start_at: '2026-01-14T00:30:00+10:00' };
     const day = (date) => store.query({
