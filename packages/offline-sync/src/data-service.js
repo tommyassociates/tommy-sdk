@@ -1387,9 +1387,9 @@ export function createDataService({
     if (invalidated) emitStatus();
   });
 
-  function noteFetched(group, id, at, present = null) {
+  function noteFetched(group, id, at, present, rowKey) {
     group.fetched.delete(id);
-    group.fetched.set(id, { at, present });
+    group.fetched.set(id, { at, present, rowKey });
     while (group.fetched.size > METHOD_FRESH_KEPT) group.fetched.delete(group.fetched.keys().next().value);
   }
   // Removes only keys named gone, never one changed locally since or unsent.
@@ -1566,9 +1566,18 @@ export function createDataService({
         const rows = await Promise.all(ids.map((id) => Promise.resolve().then(() => store.getRaw(String(id))).catch(() => null)));
         return new Set(ids.filter((id, at) => !rows[at]));
       }
+      const checked = await Promise.all(ids.map(async (id) => {
+        const key = group.fetched.get(id)?.rowKey;
+        if (key === undefined) return false;
+        const row = await Promise.resolve().then(() => store.getRaw(key)).catch(() => null);
+        return row?.[method.field] != null && String(row[method.field]) === String(id);
+      }));
+      const unresolved = ids.filter((_, index) => !checked[index]);
+      if (!unresolved.length) return new Set();
+      // Another row may still carry the value after a deletion or reassignment.
       const held = new Set((await Promise.resolve().then(() => rawRows(store)).catch(() => []) || []).map((row) => row?.[method.field])
         .filter((value) => value !== undefined && value !== null).map(String));
-      return new Set(ids.filter((id) => !held.has(String(id))));
+      return new Set(unresolved.filter((id) => !held.has(String(id))));
     }
 
     async function lookup() {
@@ -1581,8 +1590,11 @@ export function createDataService({
       const freshEntry = (entry) => !!entry && fresh(entry.at);
       const evicted = batchParam ? await evictedIds(params[batchParam]
         .filter((id) => { const entry = group.fetched.get(id); return freshEntry(entry) && entry.present === true; })) : new Set();
-      const unansweredBy = (ids) => (method.field && ids ? async (records, keyPath) => {
+      const unansweredBy = (ids, rowKeys) => (method.field && ids ? async (records, keyPath) => {
         const answeredValues = new Set(records.map((record) => String(record[method.field])));
+        if (method.field !== keyPath) {
+          for (const row of records) rowKeys.set(String(row[method.field]), String(row[keyPath]));
+        }
         const missing = ids.filter((id) => !answeredValues.has(id));
         if (!missing.length) return { keys: [], field: method.field, values: [] };
         if (method.field === keyPath) return { keys: missing, field: method.field, values: missing };
@@ -1648,6 +1660,7 @@ export function createDataService({
         }
         try {
           let stored = null;
+          const rowKeys = new Map();
           let truncated = false;
           let revision = null;
           const query = method.pruneQuery?.(asked);
@@ -1667,7 +1680,7 @@ export function createDataService({
             stored = await commitMethod({
               name, label, store, decl,
             }, spec, answer, {
-              touched, turn, startedAt, current, unanswered: unansweredBy(ids) || unansweredOf(asked, requested, revision), strictReceipt: method.strictReceipt === true,
+              touched, turn, startedAt, current, unanswered: unansweredBy(ids, rowKeys) || unansweredOf(asked, requested, revision), strictReceipt: method.strictReceipt === true,
             });
             if (stored && method.strictReceipt === true) stored.receiptRevision = generationOf(name);
             if (stored && !stored.more && method.retainHeldKeys && current()) {
@@ -1702,7 +1715,7 @@ export function createDataService({
           if (groupVoid(group) !== voidAtStart) return;
           if (ids) {
             const absent = Array.isArray(stored.absent) ? new Set(stored.absent.map(String)) : null;
-            ids.forEach((id) => noteFetched(group, id, began, absent ? !absent.has(String(id)) : null));
+            ids.forEach((id) => noteFetched(group, id, began, absent ? !absent.has(String(id)) : null, rowKeys.get(id)));
           }
           group.state.syncedAt = now();
           if (!batchParam) emitStatus();

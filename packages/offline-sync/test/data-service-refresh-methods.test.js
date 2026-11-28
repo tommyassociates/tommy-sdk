@@ -32,6 +32,28 @@ const methods = (api, extra = {}) => ({
 });
 
 describe('refresh methods', () => {
+  it('validates a fresh secondary ID using its held row and checks other mappings after reassignment', async () => {
+    const { data, store } = service();
+    const api = server([member(1)]);
+    const target = { collection: 'members', method: 'byUserIds', params: { user_ids: ['101'] } };
+    const ask = () => data.refresh(target, { mode: 'visible' });
+    data.source('members', { fetch: api.whole, methods: methods(api, { field: 'user_id' }) });
+    try {
+      await ask();
+      const scan = vi.spyOn(store, 'getAllRaw');
+      await ask();
+      expect(scan).not.toHaveBeenCalled();
+      expect(api.byUserIds).toHaveBeenCalledTimes(1);
+      await store.put(member(1, { user_id: '102' }));
+      await store.put(member(2, { user_id: '101' }));
+      await ask();
+      expect(api.byUserIds).toHaveBeenCalledTimes(1);
+      await store.delete('2');
+      await ask();
+      expect(api.byUserIds).toHaveBeenCalledTimes(2);
+    } finally { data.dispose(); }
+  });
+
   it('keeps only complete exact held keys across service recreation and clears them on purge', async () => {
     const persisted = new Map();
     const retainedMethodKeys = {
