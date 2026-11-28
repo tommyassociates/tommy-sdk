@@ -75,6 +75,31 @@ describe('refresh methods', () => {
     reopened.dispose();
   });
 
+  it('preserves opaque method parameters exactly within the declared UTF-8 byte limit', async () => {
+    const { data } = service();
+    const fetch = vi.fn(async () => []);
+    const source = max => ({
+      fetch, methods: { cursorPage: { params: { cursor: { type: 'opaque', max } }, fetch } },
+    });
+    const page = cursor => data.refresh({ collection: 'members', method: 'cursorPage', params: { cursor } });
+    try {
+      for (const max of [undefined, 0, 8193]) {
+        expect(() => data.source('members', source(max))).toThrow(expect.objectContaining({ code: 'DATA_INVALID' }));
+      }
+      data.source('members', source(5));
+      for (const value of ['', ' Å  ']) {
+        await page(value);
+        expect(fetch.mock.lastCall[0].cursor).toBe(value);
+      }
+      for (const value of [42, 'ÅÅÅ']) {
+        await expect(page(value)).rejects.toMatchObject({ code: 'DATA_INVALID' });
+      }
+      expect(fetch).toHaveBeenCalledTimes(2);
+    } finally {
+      data.dispose();
+    }
+  });
+
   it('refuses an unknown method, unknown params and params of the wrong shape, without fetching', async () => {
     const { data } = service();
     const api = server([member(1)]);

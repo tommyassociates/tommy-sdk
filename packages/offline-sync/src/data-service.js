@@ -217,7 +217,7 @@ function checkRead(read) {
 export const MAX_METHOD_IDS = 200;
 export const MAX_METHOD_ROWS = 5000;
 export const MAX_METHOD_GONE = 5000;
-export const METHOD_PARAM_TYPES = Object.freeze(['ids', 'id', 'string', 'date', 'boolean', 'page']);
+export const METHOD_PARAM_TYPES = Object.freeze(['ids', 'id', 'string', 'opaque', 'date', 'boolean', 'page']);
 export const METHOD_SHARE_MS = 30 * 1000;
 const METHOD_FRESH_KEPT = 5000;
 const METHOD_GROUPS_KEPT = 500;
@@ -241,8 +241,11 @@ function checkMethods(methods) {
       if (!METHOD_NAME.test(param.replace(/_/g, 'x'))) refuse(`'${name}.${param}' is not a param name`);
       if (!spec || !METHOD_PARAM_TYPES.includes(spec.type)) refuse(`'${name}.${param}' needs a type (${METHOD_PARAM_TYPES.join(', ')})`);
       if (Object.keys(spec).some((field) => !['type', 'max', 'optional'].includes(field))) refuse(`'${name}.${param}' takes type, max, optional only`);
+      if (spec.type === 'opaque') {
+        if (!Number.isSafeInteger(spec.max) || spec.max < 1 || spec.max > 8192) refuse(`'${name}.${param}' needs a byte limit between 1 and 8192`);
+      }
       const ceiling = spec.type === 'ids' ? MAX_METHOD_IDS : MAX_METHOD_STRING;
-      if (spec.max !== undefined && (!['ids', 'string'].includes(spec.type) || !Number.isSafeInteger(spec.max) || spec.max < 1 || spec.max > ceiling)) {
+      if (spec.type !== 'opaque' && spec.max !== undefined && (!['ids', 'string'].includes(spec.type) || !Number.isSafeInteger(spec.max) || spec.max < 1 || spec.max > ceiling)) {
         refuse(`'${name}.${param}.max' is for ids (1 to ${MAX_METHOD_IDS}) or a string (1 to ${MAX_METHOD_STRING})`);
       }
       if (spec.optional !== undefined && typeof spec.optional !== 'boolean') refuse(`'${name}.${param}.optional' must be a boolean`);
@@ -296,6 +299,9 @@ function methodParams(collection, name, method, given) {
       const id = methodId(value);
       if (id === null) refuse(`'${param}' is not an id`);
       out[param] = id;
+    } else if (spec.type === 'opaque') {
+      if (typeof value !== 'string' || value.length > spec.max || new TextEncoder().encode(value).length > spec.max) refuse(`'${param}' exceeds its opaque string budget`);
+      out[param] = value;
     } else if (spec.type === 'string') {
       const max = spec.max || MAX_METHOD_STRING;
       if (typeof value !== 'string' || !value.trim() || value.trim().length > max) refuse(`'${param}' must be a string of 1 to ${max} characters`);
