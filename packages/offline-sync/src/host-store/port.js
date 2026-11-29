@@ -601,9 +601,9 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
           let rowCount = store.rowCount;
           let totalBytes = store.bytes;
           const metaKeys = changes.map((change) => rowKey(handle.owner, handle.namespace, store.generation, META, change.key));
-          const olds = ordered ? await getMany(tx, 'rows', metaKeys) : null;
+          const olds = ordered || typeof tx.getMany === 'function' ? await getMany(tx, 'rows', metaKeys) : null;
           for (const [index, change] of changes.entries()) {
-            const old = ordered ? olds[index] : await tx.get('rows', metaKeys[index]);
+            const old = olds ? olds[index] : await tx.get('rows', metaKeys[index]);
             const valueBytes = change.op === 'put' ? bytes(change.json) : 0;
             rowCount += change.op === 'put' ? (old ? 0 : 1) : (old ? -1 : 0);
             totalBytes += valueBytes - (old?.bytes || 0);

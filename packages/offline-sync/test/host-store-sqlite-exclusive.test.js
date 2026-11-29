@@ -41,6 +41,29 @@ describe('exclusive SQLite database', () => {
     } finally { native.dispose(); }
   });
 
+  it.each([false, true])('batches old row metadata in SQLite commits (exclusive=%s)', async (exclusive) => {
+    const native = nodeDriver();
+    try {
+      const database = createSqliteDatabase({ driver: native.driver, exclusive });
+      const port = createHostStorePort({ database, backend: exclusive ? 'capacitor_sqlite' : 'electron_sqlite' });
+      const handle = await port.open(openInput);
+      const commit = (revision, changes) => port.commit({
+        handle: handle.handle, expectedEpoch: handle.epoch, expectedStoreRevision: revision, changes,
+      });
+      const initial = await commit(handle.storeRevision, Array.from({ length: 100 }, (_, i) => put(`d${i}`, { title: 'Old' })));
+      expect(initial.ok).toBe(true);
+
+      native.statements.length = 0;
+      const changes = Array.from({ length: 99 }, (_, i) => put(`d${i}`, { title: 'New' }));
+      changes.push({ op: 'delete', key: 'd99' });
+      const updated = await commit(initial.storeRevision, changes);
+      expect(updated.ok).toBe(true);
+      expect(native.statements.filter(sql => /^SELECT .* FROM rows WHERE key (?:=|IN)/.test(sql))).toHaveLength(1);
+      const result = await port.read({ handle: handle.handle, expectedEpoch: handle.epoch, keys: ['d0', 'd98', 'd99'] });
+      expect(result.rows.map(row => [row.key, row.value.title])).toEqual([['d0', 'New'], ['d98', 'New']]);
+    } finally { native.dispose(); }
+  });
+
   it('sees each committed write, and nothing of one rolled back', async () => {
     const native = nodeDriver();
     try {
