@@ -59,6 +59,35 @@ describe('strict non-batched method commit receipts', () => {
     expect(data.status('plans')).toMatchObject({ state: 'stale', syncedAt: null });
   });
 
+  it('carries an exact method continuation only on its admitted fresh receipt', async () => {
+    const { data } = setup();
+    const offline = Object.assign(new Error('offline'), { status: 503, retryable: false });
+    const fetch = vi.fn().mockResolvedValueOnce({ rows: [record()], more: true, continuation: 'next-page' })
+      .mockRejectedValueOnce(offline)
+      .mockResolvedValueOnce({ rows: [], more: false, continuation: null });
+    install(data, fetch);
+    const first = await data.refresh(target(), { mode: 'visible' });
+    expect(first).toMatchObject({ state: 'fresh', keys: ['77'], more: true, continuation: 'next-page' });
+    expect(data.status(target())).toMatchObject({ continuation: 'next-page' });
+    expect(data.status(target('2'))).not.toHaveProperty('continuation');
+    await expect(data.refresh(target(), { mode: 'visible', fromNow: true })).rejects.toMatchObject({ status: 503 });
+    expect(data.status(target())).not.toHaveProperty('continuation');
+    const last = await data.refresh(target(), { mode: 'visible', fromNow: true, retry: true });
+    expect(last).toMatchObject({ state: 'fresh', keys: [], more: false, continuation: null });
+    expect(await data.read('plans', '77')).toEqual(record());
+  });
+
+  it.each([
+    { more: true, continuation: null }, { more: false, continuation: 'wrong' },
+    { more: true, continuation: '' }, { more: true, continuation: 'a'.repeat(4097) },
+    { more: true, continuation: {} },
+  ])('rejects malformed method continuation before admitting rows %#', async (page) => {
+    const { data } = setup();
+    install(data, async () => ({ rows: [record()], ...page }));
+    await expect(data.refresh(target(), { mode: 'visible' })).rejects.toMatchObject({ code: 'DATA_INVALID' });
+    expect(await data.read('plans', '77')).toBeNull();
+  });
+
   it('keeps ordinary method status and admission shapes unchanged', async () => {
     const { data } = setup();
     install(data, async () => [record()], { strictReceipt: false });

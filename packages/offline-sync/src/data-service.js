@@ -261,8 +261,8 @@ function checkMethods(methods) {
     if (method.strictReceipt !== undefined && (typeof method.strictReceipt !== 'boolean' || method.batch)) {
       refuse(`'${name}.strictReceipt' is a boolean for a method that is not batched`);
     }
-    if (method.retainHeldKeys !== undefined && (typeof method.retainHeldKeys !== 'boolean' || method.batch || method.strictReceipt)) {
-      refuse(`'${name}.retainHeldKeys' is a boolean for a method without a batch or strict receipt`);
+    if (method.retainHeldKeys !== undefined && (typeof method.retainHeldKeys !== 'boolean' || method.batch)) {
+      refuse(`'${name}.retainHeldKeys' is a boolean for a method without a batch`);
     }
   });
 }
@@ -1268,6 +1268,8 @@ export function createDataService({
     return {
       ...status, keys: Array.isArray(state.keys) ? state.keys.slice() : null,
       more: state.more ?? null, truncated: state.truncated === true,
+      ...(strictReceipt && status.state === 'fresh' && state.continuation !== undefined
+        ? { continuation: state.continuation } : {}),
       receipt: status.state === 'fresh' && state.syncedAt !== null && Number.isSafeInteger(state.flightSeq)
         ? state.flightSeq : null,
       ...(strictReceipt ? {
@@ -1402,6 +1404,12 @@ export function createDataService({
     // An answer refused here would be refused again: never retried.
     const invalid = (why) => Object.assign(serviceError(`'${name}': a method answer ${why}`, 'DATA_INVALID'), { retryable: false });
     if (!Array.isArray(rows) || !Array.isArray(gone)) throw invalid('is rows, or { rows, gone }');
+    const more = !Array.isArray(answer) && answer?.more === true;
+    const continuation = answer?.continuation;
+    if (continuation !== undefined && (!strictReceipt || (more
+      ? typeof continuation !== 'string' || !continuation.length || continuation.length > 4096
+        || new TextEncoder().encode(continuation).length > 4096
+      : continuation !== null))) throw invalid('has an invalid continuation');
     if (rows.length > MAX_METHOD_ROWS) {
       throw Object.assign(serviceError(`'${name}': a method answered ${rows.length} rows; at most ${MAX_METHOD_ROWS}`, 'DATA_TOO_LARGE'), { retryable: false });
     }
@@ -1441,7 +1449,6 @@ export function createDataService({
     }
     if (!current()) return null;
     const answered = new Set(keys);
-    const more = !Array.isArray(answer) && answer?.more === true;
     const left = unanswered ? await unanswered(mapped, keyPath, more) : { keys: [], field: null, values: [] };
     if (!current()) return null;
     if (left.field && left.field !== keyPath) noteGoneValues(name, left.field, left.values, startedAt);
@@ -1464,7 +1471,7 @@ export function createDataService({
     const after = await Promise.all(keys.map((key) => store.getRaw(key)));
     if (strictReceipt && after.some((row) => !row || row._dirty || row._persistFailed)) throw incomplete();
     await adjustMeta(name, { added: keys.filter((key, at) => !before[at] && after[at]), removed });
-    return { keys, more, absent: unanswered ? left.values : null };
+    return { keys, more, continuation, absent: unanswered ? left.values : null };
   }
   function refreshMethodAs(wanted, {
     mode = 'silent', priority = 'normal', maxAge = 0, reason = null, fromNow = false, sinceWrite = false, retry = false,
@@ -1683,7 +1690,7 @@ export function createDataService({
               touched, turn, startedAt, current, unanswered: unansweredBy(ids, rowKeys) || unansweredOf(asked, requested, revision), strictReceipt: method.strictReceipt === true,
             });
             if (stored && method.strictReceipt === true) stored.receiptRevision = generationOf(name);
-            if (stored && !stored.more && method.retainHeldKeys && current()) {
+            if (stored && method.retainHeldKeys && (stored.continuation !== undefined || !stored.more) && current()) {
               try { await retainedMethodKeys?.put(name, groupKey, stored.keys); } catch (_) { /* the held-key cache is optional */ }
             }
           }, { isCurrent: current, storing });
@@ -1701,7 +1708,10 @@ export function createDataService({
           if (!batchParam) {
             group.state.keys = stored.keys;
             group.state.more = stored.more;
-            if (method.strictReceipt === true) group.state.receiptRevision = stored.receiptRevision;
+            if (method.strictReceipt === true) {
+              group.state.receiptRevision = stored.receiptRevision;
+              group.state.continuation = stored.continuation;
+            }
           }
           group.state.state = 'fresh';
           group.state.error = null;
