@@ -97,6 +97,74 @@ describe('refresh methods', () => {
     reopened.dispose();
   });
 
+  it('retires only the refused held-method receipt across service recreation', async () => {
+    const persisted = new Map();
+    const retainedMethodKeys = {
+      async put(_collection, key, keys) { persisted.set(key, keys); },
+      async get(key) { return persisted.get(key); },
+    };
+    const options = { retainedMethodKeys };
+    const fetch = vi.fn(async ({ location_id: id }) => [member(Number(id))]);
+    const source = {
+      fetch: async () => [],
+      methods: { byLocation: { params: { location_id: { type: 'id' } }, retainHeldKeys: true, fetch } }
+    };
+    const target = (id) => ({ collection: 'members', method: 'byLocation', params: { location_id: id } });
+    const original = service(options).data;
+    const reopened = service(options).data;
+    try {
+      original.source('members', source);
+      await original.refresh(target('1'), { mode: 'visible' });
+      await original.refresh(target('2'), { mode: 'visible' });
+      fetch.mockRejectedValue(Object.assign(new Error('Denied'), { status: 403, retryable: false }));
+      await expect(original.refresh(target('1'), { mode: 'visible', fromNow: true })).rejects.toMatchObject({ status: 403 });
+      original.dispose();
+      reopened.source('members', source);
+      await expect(reopened.heldMethodKeys(target('2'))).resolves.toEqual(['2']);
+      await expect(reopened.heldMethodKeys(target('1'))).resolves.toEqual([]);
+    } finally {
+      original.dispose();
+      reopened.dispose();
+    }
+  });
+
+  it('keeps original row revisions in the held receipt across writes and service recreation', async () => {
+    const persisted = new Map();
+    const retainedMethodKeys = {
+      async put(_collection, key, keys, revisions) { persisted.set(key, { keys, revisions }); },
+      async get(key, { withRevisions = false } = {}) {
+        const receipt = persisted.get(key);
+        return withRevisions ? receipt : receipt?.keys;
+      },
+    };
+    const options = { retainedMethodKeys };
+    const fetch = async () => [member(1), member(2)];
+    const source = {
+      fetch,
+      methods: { byLocation: { params: {}, retainHeldKeys: true, retainHeldRevisions: true, fetch } },
+    };
+    const target = { collection: 'members', method: 'byLocation', params: {} };
+    const { data, store } = service(options);
+    const reopened = service(options).data;
+    try {
+      data.source('members', source);
+      await store.put(member(2, { name: 'Unsynced local edit' }));
+      await data.refresh(target, { mode: 'visible' });
+      const original = await store.getRaw('1');
+      const witness = { keys: ['1', '2'], revisions: [original._rev, null] };
+      await expect(data.heldMethodKeys(target, { withRevisions: true })).resolves.toEqual(witness);
+      await store.put(member(1, { name: 'Changed after the confirmed answer' }));
+      expect((await store.getRaw('1'))._rev).not.toBe(original._rev);
+      data.dispose();
+      reopened.source('members', source);
+      await expect(reopened.heldMethodKeys(target, { withRevisions: true })).resolves.toEqual(witness);
+      await expect(reopened.heldMethodKeys(target)).resolves.toEqual(['1', '2']);
+    } finally {
+      data.dispose();
+      reopened.dispose();
+    }
+  });
+
   it('preserves opaque method parameters exactly within the declared UTF-8 byte limit', async () => {
     const { data } = service();
     const fetch = vi.fn(async () => []);

@@ -12,13 +12,14 @@ const SELECTOR = { authorityOrigin: 'https://api.example.test', viewerId: '7' };
 const testDatabases = [];
 afterAll(async () => { await Promise.all(testDatabases.map(database => database.close())); });
 function openInput({
-  storeName = 'chats.rows', policy = 'cache', schemaVersion = 1, indexes, dateIndexes, limits = {}, who = identity(), schemaFingerprint,
+  storeName = 'chats.rows', policy = 'cache', schemaVersion = 1, indexes, dateIndexes, limits = {}, who = identity(), schemaFingerprint, preserveCacheIndexes,
 } = {}) {
   return {
     identity: who, storeName, policy, schemaVersion,
     cacheFingerprint: policy === 'authored' ? null : 'fp-1',
     limits: { maxRows: 1000, maxAgeMs: policy === 'authored' ? null : 86400000, maxBytes: null, ...limits },
     ...(indexes ? { indexes } : {}),
+    ...(preserveCacheIndexes ? { preserveCacheIndexes } : {}),
     ...(dateIndexes ? { dateIndexes } : {}),
     ...(schemaFingerprint !== undefined ? { schemaFingerprint } : {}),
   };
@@ -137,6 +138,52 @@ describe.each(DATABASES)('host store collections on %s', (_name, create) => {
     expect((await stores()).find((row) => row.label === storeName)).toMatchObject({ rowCount: 3, dirtyCount: 1 });
     await expect(port.open(openInput({ storeName, dateIndexes: { byStart: 'start_at' }, policy: 'authored' })))
       .rejects.toMatchObject({ reason: 'unserializable' });
+  });
+
+  it('adds an opted-in cache index without dropping rows, even after an older declaration opens it', async () => {
+    const { open, stores, database } = await setup(create);
+    const storeName = 'workforce.leave_requests';
+    const before = await open({ storeName });
+    const rows = [
+      { id: 1, user_id: 31 },
+      { id: 2, user_id: 32 },
+      { id: 3, user_id: 31, _dirty: true },
+      { id: 4, label: 'No user yet' },
+    ];
+    expect((await before.put(rows)).ok).toBe(true);
+    const indexed = await open({ storeName, indexes: { byMember: 'user_id' }, preserveCacheIndexes: true });
+    expect(indexed.migration).toBeUndefined();
+    expect(await indexed.all()).toEqual(rows);
+    const cache = await database.transaction('readonly', async (tx) => {
+      const [stored] = await tx.scan('stores', [], { limit: 1 });
+      return stored;
+    });
+    expect(cache.indexes).toEqual({});
+    expect(cache.preservedIndexes).toEqual({ byMember: ['user_id'] });
+    await expect(open({ storeName, indexes: { byMember: 'id' }, preserveCacheIndexes: true }))
+      .rejects.toMatchObject({ reason: 'unavailable' });
+    expect(await indexed.all()).toEqual(rows);
+    const member = (value) => indexed.query({ index: 'byMember', equals: [value] }).then(page => page.rows.map(row => row.value.id));
+    expect(await member(31)).toEqual([1, 3]);
+    const older = await open({ storeName });
+    expect(await older.all()).toEqual(rows);
+    expect((await older.put([{ ...rows[0], user_id: 32 }])).ok).toBe(true);
+    expect(await member(31)).toEqual([3]);
+    expect(await member(32)).toEqual([1, 2]);
+    expect((await older.remove(['2'])).ok).toBe(true);
+    expect(await member(32)).toEqual([1]);
+    expect((await stores()).find(row => row.label === storeName)).toMatchObject({ rowCount: 3, dirtyCount: 1 });
+  });
+
+  it('keeps an indexed cache initially created by the opted-in declaration when an older client opens it', async () => {
+    const { open } = await setup(create);
+    const storeName = 'workforce.leave_requests';
+    const indexed = await open({ storeName, indexes: { byMember: 'user_id' }, preserveCacheIndexes: true });
+    const row = { id: 1, user_id: 31 };
+    expect((await indexed.put([row])).ok).toBe(true);
+    const older = await open({ storeName });
+    expect(await older.all()).toEqual([row]);
+    expect((await indexed.query({ index: 'byMember', equals: [31] })).rows.map(item => item.value)).toEqual([row]);
   });
 
   it('reuses an identical date entry and still moves or deletes it when the row changes', async () => {

@@ -233,7 +233,7 @@ function checkMethods(methods) {
   Object.entries(methods).forEach(([name, method]) => {
     if (!METHOD_NAME.test(name)) refuse(`'${name}' is not a method name`);
     if (!method || typeof method !== 'object' || typeof method.fetch !== 'function') refuse(`'${name}' needs a fetch`);
-    const known = ['params', 'fetch', 'batch', 'field', 'cadenceMs', 'available', 'prunesWhere', 'pruneQuery', 'strictReceipt', 'retainHeldKeys'];
+    const known = ['params', 'fetch', 'batch', 'field', 'cadenceMs', 'available', 'prunesWhere', 'pruneQuery', 'strictReceipt', 'retainHeldKeys', 'retainHeldRevisions'];
     if (Object.keys(method).some((field) => !known.includes(field))) refuse(`'${name}' takes ${known.join(', ')} only`);
     const { params } = method;
     if (!params || typeof params !== 'object' || Array.isArray(params)) refuse(`'${name}' needs its params`);
@@ -263,6 +263,9 @@ function checkMethods(methods) {
     }
     if (method.retainHeldKeys !== undefined && (typeof method.retainHeldKeys !== 'boolean' || method.batch)) {
       refuse(`'${name}.retainHeldKeys' is a boolean for a method without a batch`);
+    }
+    if (method.retainHeldRevisions !== undefined && (typeof method.retainHeldRevisions !== 'boolean' || !method.retainHeldKeys)) {
+      refuse(`'${name}.retainHeldRevisions' needs retained held keys`);
     }
   });
 }
@@ -1323,6 +1326,7 @@ export function createDataService({
       if (group.collection !== name) return;
       if (!lost) {
         group.fetched.clear();
+        group.state.heldRevisions = null;
         voidGroup(group);
         return;
       }
@@ -1396,7 +1400,7 @@ export function createDataService({
   }
   // Removes only keys named gone, never one changed locally since or unsent.
   async function commitMethod({ name, label, store, decl }, spec, answer, {
-    touched, turn, startedAt, current, unanswered = null, strictReceipt = false,
+    touched, turn, startedAt, current, unanswered = null, strictReceipt = false, retainHeldRevisions = false,
   }) {
     const keyPath = decl?.keyPath || 'id';
     const rows = Array.isArray(answer) ? answer : answer?.rows;
@@ -1441,11 +1445,13 @@ export function createDataService({
     });
     if (refusals.length) reportRejected(store, refusals, onPersistError);
     if (strictReceipt && records.length !== mapped.length) throw incomplete();
+    const admitted = retainHeldRevisions ? new Set(records.map((row) => String(row[keyPath]))) : null;
     for (const chunk of ingestChunks(records)) {
       if (!current()) return null;
       // eslint-disable-next-line no-await-in-loop
       const applied = await turn.store.reconcile(chunk, { prune: false, keepDirty: true, syncedAt: null });
       if (strictReceipt && (applied?.upserted !== chunk.length || applied.skipped?.length || applied.unsaved?.length)) throw incomplete();
+      if (admitted) [...(applied?.skipped || []), ...(applied?.unsaved || [])].forEach((key) => admitted.delete(String(key)));
     }
     if (!current()) return null;
     const answered = new Set(keys);
@@ -1471,7 +1477,9 @@ export function createDataService({
     const after = await Promise.all(keys.map((key) => store.getRaw(key)));
     if (strictReceipt && after.some((row) => !row || row._dirty || row._persistFailed)) throw incomplete();
     await adjustMeta(name, { added: keys.filter((key, at) => !before[at] && after[at]), removed });
-    return { keys, more, continuation, absent: unanswered ? left.values : null };
+    const revisions = admitted ? after.map((row, at) => (admitted.has(keys[at]) && !row?._dirty
+      && !row?._persistFailed && Number.isSafeInteger(row?._rev) ? row._rev : null)) : null;
+    return { keys, more, continuation, absent: unanswered ? left.values : null, revisions };
   }
   function refreshMethodAs(wanted, {
     mode = 'silent', priority = 'normal', maxAge = 0, reason = null, fromNow = false, sinceWrite = false, retry = false,
@@ -1687,11 +1695,14 @@ export function createDataService({
             stored = await commitMethod({
               name, label, store, decl,
             }, spec, answer, {
-              touched, turn, startedAt, current, unanswered: unansweredBy(ids, rowKeys) || unansweredOf(asked, requested, revision), strictReceipt: method.strictReceipt === true,
+              touched, turn, startedAt, current, unanswered: unansweredBy(ids, rowKeys) || unansweredOf(asked, requested, revision),
+              strictReceipt: method.strictReceipt === true, retainHeldRevisions: method.retainHeldRevisions === true,
             });
             if (stored && method.strictReceipt === true) stored.receiptRevision = generationOf(name);
             if (stored && method.retainHeldKeys && (stored.continuation !== undefined || !stored.more) && current()) {
-              try { await retainedMethodKeys?.put(name, groupKey, stored.keys); } catch (_) { /* the held-key cache is optional */ }
+              try {
+                await retainedMethodKeys?.put(name, groupKey, stored.keys, ...(stored.revisions ? [stored.revisions] : []));
+              } catch (_) { /* the held-key cache is optional */ }
             }
           }, { isCurrent: current, storing });
           if (!batchParam && !current()) {
@@ -1707,6 +1718,7 @@ export function createDataService({
           }
           if (!batchParam) {
             group.state.keys = stored.keys;
+            if (stored.continuation !== undefined || !stored.more) group.state.heldRevisions = stored.revisions;
             group.state.more = stored.more;
             if (method.strictReceipt === true) {
               group.state.receiptRevision = stored.receiptRevision;
@@ -1730,8 +1742,21 @@ export function createDataService({
           group.state.syncedAt = now();
           if (!batchParam) emitStatus();
         } catch (error) {
+          const refusedHeld = method.retainHeldKeys && current()
+            && (refusedAccess(error) || [401, 404].includes(Number(error?.status)));
+          if (refusedHeld) {
+            group.state.keys = [];
+            group.state.heldRevisions = method.retainHeldRevisions ? [] : null;
+          }
           const reported = failed(error, batchParam ? null : current);
           if (!batchParam && reported === error) holdRefusal(groupKey, error);
+          if (refusedHeld) {
+            try {
+              await inTurn(name, async () => {
+                if (current()) await retainedMethodKeys?.put(name, groupKey, [], ...(method.retainHeldRevisions ? [[]] : []));
+              });
+            } catch (_) { /* The access refusal remains authoritative when storage is unavailable. */ }
+          }
           throw reported;
         }
       };
@@ -2635,7 +2660,7 @@ export function createDataService({
         return { removed };
       });
     },
-    async heldMethodKeys(target) {
+    async heldMethodKeys(target, { withRevisions = false } = {}) {
       live();
       const wanted = targetOf(target);
       const { name, decl } = local(wanted.collection);
@@ -2646,11 +2671,27 @@ export function createDataService({
       const before = voidOf(name);
       const params = methodParams(name, wanted.method, method, wanted.params);
       const groupKey = JSON.stringify([form, name, wanted.method, params]);
+      if (withRevisions && !method.retainHeldRevisions) return null;
+      const memoryReceipt = () => {
+        const group = methodGroups.get(groupKey);
+        return Array.isArray(group?.state.heldRevisions) ? { keys: group.state.keys, revisions: group.state.heldRevisions } : null;
+      };
+      const validKeys = (keys) => Array.isArray(keys) && keys.length <= MAX_METHOD_ROWS && keys.every((key) => methodId(key) === key);
+      const validReceipt = (receipt) => validKeys(receipt?.keys) && Array.isArray(receipt.revisions)
+        && receipt.revisions.length === receipt.keys.length
+        && receipt.revisions.every((rev) => rev === null || (Number.isSafeInteger(rev) && rev > 0));
       let keys;
-      try { keys = await retainedMethodKeys?.get(groupKey); } catch (_) { return null; }
+      try {
+        keys = withRevisions ? memoryReceipt() ?? await retainedMethodKeys?.get(groupKey, { withRevisions })
+          : await retainedMethodKeys?.get(groupKey);
+      } catch (_) { return null; }
       live();
       if (voidOf(name) !== before || formOf(jobContextNow()) !== form || (sources.get(name) || decl?.source) !== source) return null;
-      return Array.isArray(keys) && keys.length <= MAX_METHOD_ROWS && keys.every((key) => methodId(key) === key) ? keys : null;
+      if (withRevisions) {
+        const receipt = memoryReceipt() ?? keys;
+        return validReceipt(receipt) ? { keys: receipt.keys.slice(), revisions: receipt.revisions.slice() } : null;
+      }
+      return validKeys(keys) ? keys : null;
     },
     status(target, { receipt = false } = {}) {
       const wanted = targetOf(target);
