@@ -1,7 +1,7 @@
 import {
   reconcileFetched, windowKeyOf, previousByKey, reportRejected,
 } from './reconcile.js';
-import { copyStorageRow, isOwnCopy } from './transactional-store.js'; // eslint-disable-line import/extensions
+import { copyStorageRow, isOwnCopy, StorageReadError } from './transactional-store.js'; // eslint-disable-line import/extensions
 import { boundedBatches } from './bytes.js';
 import { storeMutationOrigin, withStoreMutationOrigin } from './store-mutation-origin.js';
 import createTargetStateBudget from './target-state-budget.js'; // eslint-disable-line import/extensions
@@ -145,19 +145,29 @@ function queryLimit(limit) {
   return limit;
 }
 
-async function queryPages(store, index, range, { limit = 50, cursor: start = null, raw = false } = {}) {
+async function queryPages(store, index, range, { limit = 50, cursor: start = null, raw = false, consistent = false } = {}) {
   queryLimit(limit);
   const rows = [];
   let cursor = start;
   let complete = false;
+  let snapshot = null;
   do {
     // eslint-disable-next-line no-await-in-loop
-    const page = await store.query(index, range, { limit: Math.min(PAGE_ROWS, limit - rows.length), cursor, ...(raw ? { raw: true } : {}) });
+    const page = await store.query(index, range, { limit: Math.min(PAGE_ROWS, limit - rows.length), cursor,
+      ...(raw ? { raw: true } : {}), ...(consistent ? { consistent: true } : {}) });
+    if (consistent) {
+      const version = page.snapshot;
+      if (!Number.isSafeInteger(version?.epoch) || !Number.isSafeInteger(version?.storeRevision)) throw new StorageReadError('unavailable');
+      if (snapshot && (snapshot.epoch !== version.epoch || snapshot.storeRevision !== version.storeRevision)) {
+        throw new StorageReadError('conflict');
+      }
+      snapshot = version;
+    }
     rows.push(...page.rows);
     complete = page.complete;
     cursor = page.complete ? null : page.nextCursor;
   } while (cursor !== null && rows.length < limit);
-  return { rows, nextCursor: complete ? null : cursor, complete };
+  return { rows, nextCursor: complete ? null : cursor, complete, ...(consistent ? { snapshot } : {}) };
 }
 const RANGE_FIELDS = new Set(['index', 'equals', 'prefix', 'lower', 'upper']);
 function wholeRange(spec, operation) {
@@ -324,8 +334,11 @@ function methodParams(collection, name, method, given) {
 }
 export const MAX_ANY_OF = 500;
 function checkQuery(spec = {}) {
-  const { index, limit = 50, cursor = null, where, raw: _raw, ...range } = spec;
+  const { index, limit = 50, cursor = null, where, raw: _raw, consistent = false, ...range } = spec;
   queryLimit(limit);
+  if (typeof consistent !== 'boolean' || (consistent && (!index || cursor !== null || range.anyOf !== undefined))) {
+    throw serviceError('query: consistent requires one indexed range without a cursor', 'DATA_INVALID');
+  }
   if (range.anyOf !== undefined) {
     if (!Array.isArray(range.anyOf) || range.anyOf.length > MAX_ANY_OF
       || range.anyOf.some((value) => value === null || value === undefined || (typeof value === 'object' && !Array.isArray(value)))) {
@@ -341,7 +354,7 @@ function checkQuery(spec = {}) {
 }
 async function runQuery(store, keyPath, spec = {}) {
   checkQuery(spec);
-  const { index, limit = 50, cursor = null, where, raw = false, ...range } = spec;
+  const { index, limit = 50, cursor = null, where, raw = false, consistent = false, ...range } = spec;
   if (index && Array.isArray(range.anyOf)) {
     const keyOf = (row) => String(row[keyPath]);
     const seen = new Set();
@@ -369,7 +382,7 @@ async function runQuery(store, keyPath, spec = {}) {
     return { rows: rows.map(raw === true ? copyRow : clean), nextCursor: null, complete };
   }
   if (index) {
-    const page = await queryPages(store, index, range, { limit, cursor, raw: raw === true });
+    const page = await queryPages(store, index, range, { limit, cursor, raw: raw === true, consistent });
     return { ...page, rows: page.rows.map(raw === true ? copyRow : clean) };
   }
   const all = raw === true && store.getAllRaw ? await store.getAllRaw() : await store.getAll();

@@ -627,15 +627,18 @@ export function createTransactionalDataStore({ name, keyPath, backend, validate,
         return { upserted, pruned, ...(prunedKeys.length ? { prunedKeys } : {}), ...counts };
       });
     },
-    async query(index, range = {}, { limit = 50, cursor = null, raw = false } = {}) {
+    async query(index, range = {}, { limit = 50, cursor = null, raw = false, consistent = false } = {}) {
       live();
       const visible = (row) => raw || paintable(row);
       const physical = typeof backend.query === 'function' && (!Array.isArray(backend.indexes) || backend.indexes.includes(index));
       if (physical) {
         const result = await backend.query({ index, ...range, limit, afterKey: cursor, ...(raw ? { aged: true } : {}) });
         live();
-        return { rows: result.rows.map((row) => row.value).filter(visible).map(copy), nextCursor: result.nextKey, complete: result.nextKey === null };
+        const { epoch, storeRevision } = result;
+        return { rows: result.rows.map((row) => row.value).filter(visible).map(copy), nextCursor: result.nextKey, complete: result.nextKey === null,
+          ...(consistent ? { snapshot: { epoch, storeRevision } } : {}) };
       }
+      if (consistent) throw new StorageReadError('unavailable');
       const declared = indexes?.[index];
       if (!declared || typeof queryRows !== 'function') throw new StorageReadError(typeof backend.query === 'function' ? 'unserializable' : 'unavailable');
       const fields = Array.isArray(declared) ? declared : [declared];

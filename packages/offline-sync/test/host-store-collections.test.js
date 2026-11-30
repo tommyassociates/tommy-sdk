@@ -13,7 +13,7 @@ const testDatabases = [];
 afterAll(async () => { await Promise.all(testDatabases.map(database => database.close())); });
 function openInput({
   storeName = 'chats.rows', policy = 'cache', schemaVersion = 1, indexes, dateIndexes, limits = {}, who = identity(), schemaFingerprint, preserveCacheIndexes,
-  carryInIndex,
+  carryInIndex, scopedCarryInIndexes,
 } = {}) {
   return {
     identity: who, storeName, policy, schemaVersion,
@@ -23,6 +23,7 @@ function openInput({
     ...(preserveCacheIndexes ? { preserveCacheIndexes } : {}),
     ...(dateIndexes ? { dateIndexes } : {}),
     ...(carryInIndex ? { carryInIndex } : {}),
+    ...(scopedCarryInIndexes ? { scopedCarryInIndexes } : {}),
     ...(schemaFingerprint !== undefined ? { schemaFingerprint } : {}),
   };
 }
@@ -108,6 +109,49 @@ describe.each(DATABASES)('host store collections on %s', (_name, create) => {
     await expect(old.query({ index: 'carryIn', lower })).resolves.toEqual({ ok: false, reason: 'unserializable' });
   });
 
+  it('caps carry-in after selecting the subject and binds continuation to the same scope', async () => {
+    const { open, database } = await setup(create);
+    testDatabases.push(database);
+    const storeName = 'workforce.shifts';
+    const carryInIndex = ['start_at', 'end_at'];
+    const prior = await open({ storeName, carryInIndex });
+    const lower = Date.parse('2026-11-23T14:00:00Z');
+    const others = Array.from({ length: 28 }, (_, i) => ({
+      id: String(i + 100), assignee_id: 9, client_id: 9,
+      start_at: new Date(lower - 120).toISOString(), end_at: new Date(lower).toISOString(),
+    }));
+    const first = { ...others[0], id: '701', assignee_id: 1, client_id: 2, end_at: new Date(lower).toISOString() };
+    const second = { ...first, id: '702', assignee_id: '1', client_id: '1' };
+    const third = { ...first, id: '703', assignee_id: 2, client_id: 1 };
+    const startsNow = { ...first, id: '704', start_at: new Date(lower).toISOString() };
+    expect((await prior.put([...others, first, second, third, startsNow])).ok).toBe(true);
+    const current = await open({
+      storeName, carryInIndex, scopedCarryInIndexes: {
+        carryByAssignee: ['assignee_id', ...carryInIndex], carryByClient: ['client_id', ...carryInIndex],
+      },
+    });
+    const read = (extra) => current.query({ index: 'carryByAssignee', prefix: ['1'], lower, limit: 1, ...extra });
+    const shared = await prior.query({ index: 'carryIn', lower, limit: 5 });
+    expect(shared.rows.map(({ key }) => key)).toEqual(['100', '101', '102', '103', '104']);
+    expect(shared.nextKey).toBeTruthy();
+    await expect(read({ prefix: ['0'] })).resolves.toEqual({ ok: false, reason: 'unserializable' });
+    await expect(read({ upper: lower })).resolves.toEqual({ ok: false, reason: 'unserializable' });
+    const page = await read();
+    expect(page.rows.map(({ value }) => value)).toEqual([first]);
+    expect(page.nextKey).toBeTruthy();
+    await expect(read({ prefix: [1], afterKey: page.nextKey })).resolves.toMatchObject({ rows: [{ value: second }], nextKey: null });
+    for (const scope of [{ prefix: [2] }, { index: 'carryByClient' }, { lower: lower + 1 }]) {
+      await expect(read({ ...scope, afterKey: page.nextKey })).resolves.toEqual({ ok: false, reason: 'unserializable' });
+    }
+    await expect(read({ index: 'carryByClient', limit: 5 })).resolves.toMatchObject({
+      rows: [{ value: second }, { value: third }], nextKey: null,
+    });
+    expect((await prior.put([{ ...first, assignee_id: 2 }])).ok).toBe(true);
+    await expect(read({ afterKey: page.nextKey })).resolves.toEqual({ ok: false, reason: 'conflict' });
+    await expect(read()).resolves.toMatchObject({ rows: [{ value: second }], nextKey: null });
+    await expect(prior.query({ index: 'carryIn', lower, limit: 5 })).resolves.toMatchObject({ rows: shared.rows });
+  });
+
   it('rebuilds carry-in incrementally when a writer from an older runtime misses its postings', async () => {
     const { open, database } = await setup(create);
     testDatabases.push(database);
@@ -176,6 +220,111 @@ describe.each(DATABASES)('host store collections on %s', (_name, create) => {
     expect(ready.rows.map(({ value }) => value)).toEqual([early, history[0]]);
     expect(ready.nextKey).toBeNull();
     expect((await old.all()).find((row) => row.id === '100')).toEqual(history[0]);
+  });
+
+  it('adds subject date indexes without interrupting existing date readers or writers', async () => {
+    const bodyReads = [];
+    const { open, database } = await setup(() => {
+      const db = create();
+      return { ...db, transaction: (mode, work) => db.transaction(mode, (tx) => work({
+        ...tx,
+        getMany(table, keys) {
+          if (table === 'rows' && keys[0]?.[3] === 'b') bodyReads.push(...keys.map((key) => key[4]));
+          return typeof tx.getMany === 'function' ? tx.getMany(table, keys) : Promise.all(keys.map((key) => tx.get(table, key)));
+        },
+      })) };
+    });
+    testDatabases.push(database);
+    const storeName = 'workforce.shifts';
+    const byStart = { byStart: 'start_at' };
+    const old = await open({ storeName, dateIndexes: byStart });
+    const start = '2026-01-13T10:00:00Z';
+    const end = Date.parse('2026-01-13T12:00:00Z');
+    const scope = { lower: Date.parse(start), upper: end };
+    const rows = Array.from({ length: 210 }, (_, i) => ({
+      id: String(i + 100), assignee_id: 12, client_id: 7, start_at: start,
+    }));
+    const matches = [
+      { id: '310', assignee_id: '1', client_id: 7, start_at: '2026-01-13T21:00:00+10:00' },
+      { id: '311', assignee_id: 1, client_id: 1, start_at: '2026-01-13T12:00:00Z' },
+      { id: '312', assignee_id: 12, client_id: '1', start_at: '2026-01-13T11:45:00Z' },
+    ];
+    expect((await old.put(rows.slice(0, 200))).ok).toBe(true);
+    expect((await old.put([...rows.slice(200), ...matches])).ok).toBe(true);
+    const updated = await open({ storeName, dateIndexes: {
+      ...byStart, byAssignee: ['assignee_id', 'start_at'], byClient: ['client_id', 'start_at'],
+    } });
+    const queryOld = () => old.query({ index: 'byStart', ...scope, limit: 2 });
+    const queryPerson = (extra) => updated.query({ index: 'byAssignee', prefix: [1], ...scope, limit: 1, ...extra });
+    await expect(updated.query({ index: 'byAssignee', ...scope }))
+      .resolves.toEqual({ ok: false, reason: 'unserializable' });
+    await expect(queryPerson()).resolves.toEqual({ ok: false, reason: 'index-building' });
+    await expect(queryOld()).resolves.toMatchObject({ rows: [{ key: '100' }, { key: '101' }] });
+    const moved = { ...rows[0], assignee_id: 1 };
+    expect((await old.put([moved])).ok).toBe(true);
+    await expect(queryPerson()).resolves.toEqual({ ok: false, reason: 'index-building' });
+    await expect(queryOld()).resolves.toMatchObject({ rows: [{ key: '100' }, { key: '101' }] });
+    const first = await queryPerson();
+    expect(first.rows.map(({ value }) => value)).toEqual([moved]);
+    const second = await queryPerson({ prefix: ['1'], afterKey: first.nextKey });
+    expect(second.rows.map(({ value }) => value)).toEqual([matches[0]]);
+    const third = await queryPerson({ afterKey: second.nextKey });
+    expect(third.rows.map(({ value }) => value)).toEqual([matches[1]]);
+    expect(third.nextKey).toBeNull();
+    await expect(updated.query({ index: 'byClient', prefix: [1], ...scope }))
+      .resolves.toMatchObject({ rows: [{ key: '312' }, { key: '311' }] });
+    await expect(queryOld()).resolves.toMatchObject({ rows: [{ key: '100' }, { key: '101' }] });
+    await expect(queryPerson()).resolves.toMatchObject({ rows: [{ key: '100' }] });
+    const checkpoint = await queryOld();
+    old.refresh(checkpoint);
+    expect((await old.put([{ ...matches[0], assignee_id: null }])).ok).toBe(true);
+    bodyReads.length = 0;
+    await expect(queryPerson({ limit: 10 })).resolves.toMatchObject({ rows: [{ key: '100' }, { key: '311' }] });
+    expect(bodyReads).toEqual(['100', '311']);
+  });
+
+  it('repairs compound date and carry postings after a legacy writer leaves their revision behind', async () => {
+    const { open, database } = await setup(create);
+    testDatabases.push(database);
+    const storeName = 'workforce.shifts';
+    const dateIndexes = { byStart: 'start_at' };
+    const carryInIndex = ['start_at', 'end_at'];
+    const old = await open({ storeName, dateIndexes, carryInIndex });
+    const row = { id: '7', assignee_id: 1, start_at: '2026-01-13T10:00:00Z', end_at: '2026-01-13T12:00:00Z' };
+    const moved = { ...row, assignee_id: 2 };
+    expect((await old.put([row])).ok).toBe(true);
+    const active = await open({
+      storeName, dateIndexes: { ...dateIndexes, byPerson: ['assignee_id', 'start_at'] }, carryInIndex,
+      scopedCarryInIndexes: { carryByPerson: ['assignee_id', ...carryInIndex] },
+    });
+    const lower = Date.parse(row.start_at);
+    const day = () => old.query({ index: 'byStart', lower });
+    const person = (subject) => active.query({ index: 'byPerson', prefix: [subject], lower });
+    const carry = (subject) => active.query({ index: 'carryByPerson', prefix: [subject], lower: lower + 1, includeAged: true });
+    const sharedCarry = () => old.query({ index: 'carryIn', lower: lower + 1, includeAged: true });
+    await expect(person(1)).resolves.toMatchObject({ rows: [{ value: row }] });
+    await expect(carry(1)).resolves.toMatchObject({ rows: [{ value: row }] });
+    await expect(sharedCarry()).resolves.toMatchObject({ rows: [{ value: row }] });
+    await expect(day()).resolves.toMatchObject({ rows: [{ value: row }] });
+    await expect(person(1)).resolves.toMatchObject({ rows: [{ value: row }] });
+    await database.transaction('readwrite', async (tx) => {
+      const [store] = await tx.scan('stores', [], { limit: 1 });
+      const body = await tx.get('rows', [...store.key, store.generation, 'b', row.id]);
+      body.json = JSON.stringify(moved);
+      store.revision += 1;
+      store.dateIndexRevision = store.revision;
+      store.carryInIndex.revision = store.revision;
+      await tx.put('rows', body);
+      await tx.put('stores', store);
+    });
+    await expect(day()).resolves.toMatchObject({ rows: [{ value: moved }] });
+    await expect(person(1)).resolves.toEqual({ ok: false, reason: 'index-building' });
+    await expect(day()).resolves.toMatchObject({ rows: [{ value: moved }] });
+    await expect(person(1)).resolves.toMatchObject({ rows: [] });
+    await expect(person(2)).resolves.toMatchObject({ rows: [{ value: moved }] });
+    await expect(sharedCarry()).resolves.toMatchObject({ rows: [{ value: moved }] });
+    await expect(carry(1)).resolves.toMatchObject({ rows: [] });
+    await expect(carry(2)).resolves.toMatchObject({ rows: [{ value: moved }] });
   });
 
   it('bounds an index read to the requested page and its continuation witness', async () => {

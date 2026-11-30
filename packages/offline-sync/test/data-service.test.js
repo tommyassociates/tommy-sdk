@@ -10,6 +10,23 @@ import { DATABASES, identity, createChannelBus, createNodeSqliteDatabase } from 
 const settle = () => new Promise((resolve) => { setTimeout(resolve, 0); });
 const INDEXES = { byChat: ['chat_id', 'seq'] };
 
+it('returns a consistent indexed snapshot and refuses mixed-revision pages', async () => {
+  const snapshot = { epoch: 1, storeRevision: 3 };
+  const query = vi.fn();
+  const service = createDataService({ resolve: () => ({ store: { query }, decl: { keyPath: 'id' } }) });
+  const spec = { index: 'byPerson', prefix: [1], limit: 3, consistent: true };
+  const first = { rows: [{ id: 1 }], complete: false, nextCursor: '1', snapshot };
+  const second = { rows: [{ id: 2 }], complete: true, nextCursor: null, snapshot };
+  query.mockResolvedValueOnce(first).mockResolvedValueOnce(second);
+  await expect(service.query('workforce.shifts', spec)).resolves.toEqual({
+    rows: [{ id: 1 }, { id: 2 }], nextCursor: null, complete: true, snapshot,
+  });
+  expect(query.mock.calls[0][1]).toEqual({ prefix: [1] });
+  expect(query.mock.calls[0][2]).toMatchObject({ consistent: true });
+  query.mockResolvedValueOnce(first).mockResolvedValueOnce({ ...second, snapshot: { ...snapshot, storeRevision: 4 } });
+  await expect(service.query('workforce.shifts', spec)).rejects.toMatchObject({ name: 'StorageReadError', reason: 'conflict' });
+});
+
 function memoryService(options = {}) {
   const stores = new Map([['chats.messages', createDataStore({ name: 'chats.messages', backend: createMemoryStoreBackend(), indexes: INDEXES })]]);
   return createDataService({ resolve: (name) => (stores.has(name) ? { store: stores.get(name), decl: { keyPath: 'id' } } : null), ...options });
