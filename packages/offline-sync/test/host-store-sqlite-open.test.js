@@ -33,6 +33,49 @@ const openInput = {
 };
 
 describe('SQLite engine connection set-up', () => {
+  it('stores scoped postings without repeated row payloads and cleans them through legacy deletes', async () => {
+    const native = nodeDriver();
+    const database = createSqliteDatabase({ driver: {
+      ...native.driver,
+      async run(sql, params) {
+        if (sql.startsWith('CREATE TRIGGER')) expect(sql).not.toContain(';\n');
+        return native.driver.run(sql, params);
+      },
+    } });
+    try {
+      const firstAccount = ['owner-41', 'shifts', 0];
+      const secondAccount = ['owner-42', 'shifts', 0];
+      const ids = ['held-0', 'held-\u{1F31F}', 'held-\uE000'];
+      const carryHead = 'carryByPerson:1:end00000000000001';
+      await database.transaction('readwrite', async (tx) => {
+        for (const scope of [firstAccount, secondAccount]) {
+          await tx.put('stores', { key: scope.slice(0, 2) });
+          for (const id of ids.toReversed()) {
+            await tx.put('rows', { key: [...scope, 'm', id], id });
+            await tx.put('rows', { key: [...scope, 'q', `byPerson\u0000s1\u0001n8000000000000000\u0000${id}`], target: id });
+            await tx.put('rows', { key: [...scope, 'j', carryHead, `n8000000000000000\u0000${id}`], target: id });
+          }
+        }
+      });
+      const count = async (sql) => Number((await native.driver.query(sql, []))[0].count);
+      expect(await count("SELECT count(*) AS count FROM rows WHERE kind IN ('q','j')")).toBe(0);
+      expect(await count('SELECT count(*) AS count FROM host_scoped_postings')).toBe(12);
+      await native.driver.run('DELETE FROM rows WHERE owner = ?', [firstAccount[0]]);
+      expect(await count('SELECT count(*) AS count FROM host_scoped_postings')).toBe(6);
+      await native.driver.run('DELETE FROM stores WHERE owner = ?', [firstAccount[0]]);
+      expect(await count('SELECT count(*) AS count FROM host_scoped_stores')).toBe(1);
+      await database.transaction('readonly', async (tx) => {
+        const scope = [...secondAccount, 'q'];
+        const first = await tx.scan('rows', scope, { limit: 2 });
+        expect(first.map(({ target }) => target)).toEqual(ids.slice(0, 2));
+        const rest = await tx.scan('rows', scope, { after: first.at(-1).key[4], limit: 2 });
+        expect(rest.map(({ target }) => target)).toEqual(ids.slice(2));
+        const carry = await tx.scan('rows', [...secondAccount, 'j', carryHead], { limit: 3 });
+        expect(carry.map(({ target }) => target)).toEqual(ids);
+      });
+    } finally { native.dispose(); }
+  });
+
   it('opens again after a refused open instead of failing every later call', async () => {
     const native = nodeDriver({ failOpens: 1 });
     try {

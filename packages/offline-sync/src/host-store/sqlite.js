@@ -5,6 +5,48 @@ const fields = ['owner', 'namespace', 'generation', 'kind'];
 const encoded = (key) => JSON.stringify(key);
 const ordering = (value) => Array.from({ length: String(value).length }, (_, index) => String(value).charCodeAt(index).toString(16).padStart(4, '0')).join('');
 const rowOrder = (parts) => parts.length === 6 ? parts[4] + '\u0001' + parts[5] : parts.at(-1);
+const fromOrdering = (value) => value.replace(/[\da-f]{4}/g, (unit) => String.fromCharCode(Number.parseInt(unit, 16)));
+// Preserve UTF-16 order while fitting ASCII posting keys and separators in single bytes.
+function compactOrder(value) {
+  return value.replace(/[\s\S]/g, (unit) => {
+    const code = unit.charCodeAt(0);
+    return code < 0x7f ? String.fromCharCode(code + 1) : `\u0080${code.toString(16).padStart(4, '0')}`;
+  });
+}
+const fromCompactOrder = (value) => value.replace(/\u0080[\da-f]{4}|[\x01-\x7f]/g, (unit) => String.fromCharCode(
+  unit.length === 1 ? unit.charCodeAt(0) - 1 : Number.parseInt(unit.slice(1), 16)
+));
+const scopedPosting = (table, key) => table === 'rows' && (key[3] === 'q' || key[3] === 'j');
+const scopeId = '(SELECT id FROM host_scoped_stores WHERE owner = ? AND namespace = ?)';
+const scopeMatch = 'owner = OLD.owner AND namespace = OLD.namespace';
+const deletedScope = `(SELECT id FROM host_scoped_stores WHERE ${scopeMatch})`;
+const SCOPED_TABLES = [
+  'CREATE TABLE IF NOT EXISTS host_scoped_stores (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, namespace TEXT NOT NULL, UNIQUE (owner, namespace))',
+  'CREATE TABLE IF NOT EXISTS host_scoped_postings (scope_id INTEGER NOT NULL, generation INTEGER NOT NULL, kind TEXT NOT NULL, position TEXT NOT NULL, target TEXT NOT NULL, PRIMARY KEY (scope_id, generation, kind, position)) WITHOUT ROWID',
+  'CREATE INDEX IF NOT EXISTS host_scoped_by_target ON host_scoped_postings(scope_id, generation, target)',
+  // The Android SQLite bridge splits statement lists at semicolon-newline pairs.
+  `CREATE TRIGGER IF NOT EXISTS host_scoped_drop_row AFTER DELETE ON rows WHEN OLD.kind = 'm' BEGIN `
+    + `DELETE FROM host_scoped_postings WHERE scope_id = ${deletedScope} AND generation = OLD.generation AND target = OLD.row_order; END`,
+  'CREATE TRIGGER IF NOT EXISTS host_scoped_drop_store AFTER DELETE ON stores BEGIN '
+    + `DELETE FROM host_scoped_postings WHERE scope_id = ${deletedScope}; DELETE FROM host_scoped_stores WHERE ${scopeMatch}; END`,
+];
+
+async function scanScoped(driver, prefix, after, limit) {
+  const [owner, namespace, generation, kind, head] = prefix;
+  const lower = head === undefined ? after : `${head}\u0001${after ?? ''}`;
+  const upper = head === undefined ? null : `${head}\u0002`;
+  const rows = await driver.query(`SELECT position, target FROM host_scoped_postings WHERE scope_id = ${scopeId}
+    AND generation = ? AND kind = ?${lower === null ? '' : ' AND position > ?'}${upper === null ? '' : ' AND position < ?'}
+    ORDER BY position LIMIT ?`, [
+    owner, namespace, generation, kind, ...(lower === null ? [] : [compactOrder(lower)]), ...(upper === null ? [] : [compactOrder(upper)]), limit,
+  ]);
+  return rows.map(({ position, target }) => {
+    const at = fromCompactOrder(position);
+    const boundary = kind === 'j' ? at.indexOf('\u0001') : -1;
+    const suffix = boundary < 0 ? [at] : [at.slice(0, boundary), at.slice(boundary + 1)];
+    return { key: [owner, namespace, generation, kind, ...suffix], target: fromOrdering(target) };
+  });
+}
 const tableName = (table) => { if (!TABLES.has(table)) throw storageError('unserializable'); return table; };
 const decoded = (rows) => rows.map((row) => JSON.parse(row.payload));
 function prefixWhere(prefix) {
@@ -58,6 +100,8 @@ export function createSqliteDatabase({ driver, exclusive = false }) {
         await driver.run('CREATE INDEX IF NOT EXISTS host_stores_policy ON stores(policy)', []);
         await driver.run('CREATE INDEX IF NOT EXISTS host_rows_prefix ON rows(owner, namespace, generation, kind, row_order)', []);
         await driver.run('CREATE INDEX IF NOT EXISTS host_stores_owner ON stores(owner, row_order)', []);
+        // Keep these derived tables compatible with version-one readers and their purge SQL.
+        for (const statement of SCOPED_TABLES) await driver.run(statement, []);
         await driver.run('PRAGMA user_version = 1', []);
         await driver.run('COMMIT', []);
       } catch (error) { await driver.run('ROLLBACK', []).catch(() => {}); throw error; }
@@ -70,6 +114,7 @@ export function createSqliteDatabase({ driver, exclusive = false }) {
         const bare = exclusive && mode !== 'readwrite';
         if (!bare) await driver.run(mode === 'readwrite' ? 'BEGIN IMMEDIATE' : 'BEGIN', []);
         const written = new Map();
+        const registeredScopes = new Set();
         let clearedHeld = false;
         const heldRows = (table) => (exclusive && HELD_TABLES.has(table) ? held.get(table) : null);
         const wrote = (table, key, json) => {
@@ -102,12 +147,29 @@ export function createSqliteDatabase({ driver, exclusive = false }) {
           },
           async put(table, row) {
             const parts = Array.isArray(row.key) ? row.key : [row.key];
+            if (scopedPosting(table, parts)) {
+              const [owner, namespace, generation, kind] = parts;
+              const scope = encoded([owner, namespace]);
+              if (!registeredScopes.has(scope)) {
+                await driver.run('INSERT INTO host_scoped_stores (owner, namespace) VALUES (?, ?) ON CONFLICT DO NOTHING', [owner, namespace]);
+                registeredScopes.add(scope);
+              }
+              await driver.run(`INSERT OR REPLACE INTO host_scoped_postings (scope_id, generation, kind, position, target)
+                VALUES (${scopeId}, ?, ?, ?, ?)`, [owner, namespace, generation, kind, compactOrder(rowOrder(parts)), ordering(row.target)]);
+              return;
+            }
             const json = JSON.stringify(row);
             await driver.run(`INSERT INTO ${tableName(table)} (key, owner, namespace, generation, kind, row_order, principal, policy, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET owner=excluded.owner, namespace=excluded.namespace, generation=excluded.generation, kind=excluded.kind, row_order=excluded.row_order, principal=excluded.principal, policy=excluded.policy, payload=excluded.payload`, [encoded(row.key), parts[0], parts[1] ?? null, parts[2] ?? null, parts[3] ?? null, ordering(rowOrder(parts)), row.principal ?? null, row.policy ?? null, json]);
             wrote(table, row.key, json);
           },
           async delete(table, key) {
+            if (scopedPosting(table, key)) {
+              await driver.run(`DELETE FROM host_scoped_postings WHERE scope_id = ${scopeId} AND generation = ? AND kind = ? AND position = ?`,
+                [...key.slice(0, 4), compactOrder(rowOrder(key))]);
+              return;
+            }
             await driver.run(`DELETE FROM ${tableName(table)} WHERE key = ?`, [encoded(key)]);
+            if (table === 'stores') registeredScopes.delete(encoded(key));
             wrote(table, key, null);
           },
           async byIndex(table, index, value, limit = 101) {
@@ -126,6 +188,7 @@ export function createSqliteDatabase({ driver, exclusive = false }) {
           },
           async scan(table, prefix, { after = null, limit = 101 } = {}) {
             if (!Number.isInteger(limit) || limit < 1 || limit > 1001) throw storageError('unserializable');
+            if (scopedPosting(table, prefix)) return scanScoped(driver, prefix, after, limit);
             const nested = table === 'rows' && prefix.length === 5 && prefix[3] === 'c';
             const leading = nested ? prefix.slice(0, 4) : prefix;
             const where = prefixWhere(leading);
@@ -141,7 +204,12 @@ export function createSqliteDatabase({ driver, exclusive = false }) {
             return result;
           },
           async deletePrefix(table, prefix) {
+            if (scopedPosting(table, prefix)) {
+              await driver.run(`DELETE FROM host_scoped_postings WHERE scope_id = ${scopeId} AND generation = ? AND kind = ?`, prefix);
+              return;
+            }
             await driver.run(`DELETE FROM ${tableName(table)} WHERE ${prefixWhere(prefix)}`, prefix);
+            if (table === 'stores') registeredScopes.clear();
             if (heldRows(table)) clearedHeld = true;
           },
         };
