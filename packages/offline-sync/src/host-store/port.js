@@ -40,7 +40,8 @@ const BODY = 'b';
 const INDEX = 'x';
 const DATE_INDEX = { kind: 'd', indexes: 'dateIndexes', revision: 'dateIndexRevision', build: 'dateIndexBuild', entries: 'dateIndex' };
 const COMPOUND_DATE_INDEX = { kind: 'q', indexes: 'compoundDateIndexes', revision: 'compoundDateIndexRevision', build: 'compoundDateIndexBuild', entries: 'compoundDateIndex' };
-const DATE_INDEXES = [DATE_INDEX, COMPOUND_DATE_INDEX];
+const SPARSE_INDEX = { kind: 'p', indexes: 'sparseIndexes', revision: 'sparseIndexRevision', build: 'sparseIndexBuild', entries: 'sparseIndex' };
+const DERIVED_INDEXES = [DATE_INDEX, COMPOUND_DATE_INDEX, SPARSE_INDEX];
 const CARRY_IN = { kind: 'c', state: 'carryInIndex', entries: 'carryIn' };
 const SCOPED_CARRY_IN = { kind: 'j', state: 'scopedCarryInIndex', entries: 'scopedCarryIn' };
 const CARRY_INDEXES = [CARRY_IN, SCOPED_CARRY_IN];
@@ -189,13 +190,13 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
   function rowKey(owner, namespace, generation, kind, key) { return [owner, namespace, generation, kind, key]; }
   const storeIndexes = (store) => (store.preservedIndexes
     ? { ...store.indexes, ...store.preservedIndexes } : store.indexes || {});
-  const datesCurrent = (store, family) => store[family.revision] === store.revision;
-  const dateBuildCurrent = (store, family) => store[family.build]?.revision === store.revision;
+  const derivedCurrent = (store, family) => store[family.revision] === store.revision;
+  const derivedBuildCurrent = (store, family) => store[family.build]?.revision === store.revision;
   function bumpIndexedRevision(store) {
     const revision = next(store.revision);
-    for (const family of DATE_INDEXES) {
-      if (datesCurrent(store, family)) store[family.revision] = revision;
-      if (dateBuildCurrent(store, family)) store[family.build].revision = revision;
+    for (const family of DERIVED_INDEXES) {
+      if (derivedCurrent(store, family)) store[family.revision] = revision;
+      if (derivedBuildCurrent(store, family)) store[family.build].revision = revision;
     }
     for (const family of CARRY_INDEXES) {
       if (store[family.state]?.revision === store.revision) store[family.state].revision = revision;
@@ -203,14 +204,14 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
     store.revision = revision;
   }
   const preservedCurrent = (store) => store.preservedIndexRevision === store.revision;
-  async function unlink(tx, store, generation, metadata, nextDates = {}, nextCarry = {}) {
+  async function unlink(tx, store, generation, metadata, nextDerived = {}, nextCarry = {}) {
     const [owner, namespace] = store.key;
     for (const [name, encoded] of Object.entries(metadata.index || {})) {
       await tx.delete('rows', rowKey(owner, namespace, generation, INDEX, indexEntry(name, encoded, metadata.id)));
     }
-    for (const family of DATE_INDEXES) {
+    for (const family of DERIVED_INDEXES) {
       for (const [name, encoded] of Object.entries(metadata[family.entries] || {})) {
-        if (same(nextDates[family.entries]?.[name], encoded)) continue;
+        if (same(nextDerived[family.entries]?.[name], encoded)) continue;
         await tx.delete('rows', rowKey(owner, namespace, generation, family.kind, indexEntry(name, encoded, metadata.id)));
       }
     }
@@ -222,7 +223,12 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
     }
     if (metadata.lru !== undefined) await tx.delete('rows', rowKey(owner, namespace, generation, LRU, metadata.lru));
   }
-  function dateEntries(indexes, value) {
+  function derivedEntries(family, indexes, value) {
+    if (family === SPARSE_INDEX) {
+      return Object.fromEntries(Object.entries(indexes)
+        .filter(([, rule]) => value[rule.emptyField] == null && rule.values.includes(value[rule.field]))
+        .map(([name]) => [name, '']));
+    }
     const dates = {};
     for (const [name, fields] of Object.entries(indexes)) {
       const time = Date.parse(value?.[fields.at(-1)]);
@@ -236,7 +242,7 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
     }
     return dates;
   }
-  async function linkDates(tx, store, generation, id, family, dates, previousDates = {}) {
+  async function linkDerived(tx, store, generation, id, family, dates, previousDates = {}) {
     const [owner, namespace] = store.key;
     for (const [name, encoded] of Object.entries(dates)) {
       if (same(previousDates[name], encoded)) continue;
@@ -319,12 +325,12 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
       limit, keyed: false, metadataOnly: false, cursorOf: (row) => row.cursor, includeAged: input.includeAged === true,
     });
   }
-  async function ensureDateIndexes(tx, store, family, indexes) {
+  async function ensureDerivedIndexes(tx, store, family, indexes) {
     const sameIndexes = same(store[family.indexes], indexes);
-    if (datesCurrent(store, family) && sameIndexes) return true;
+    if (derivedCurrent(store, family) && sameIndexes) return true;
     const [owner, namespace] = store.key;
     const { generation } = store;
-    if (!dateBuildCurrent(store, family) || !sameIndexes) {
+    if (!derivedBuildCurrent(store, family) || !sameIndexes) {
       store[family.indexes] = indexes;
       store[family.revision] = null;
       store[family.build] = { revision: store.revision, after: null, clearing: true };
@@ -346,8 +352,8 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
     const bodies = await getMany(tx, 'rows', batch.map((row) => rowKey(owner, namespace, generation, BODY, row.id)));
     for (const [at, metadata] of batch.entries()) {
       if (typeof bodies[at]?.json !== 'string') throw storageError('read-failed');
-      const dates = dateEntries(indexes, JSON.parse(bodies[at].json));
-      await linkDates(writer.tx, store, generation, metadata.id, family, dates);
+      const dates = derivedEntries(family, indexes, JSON.parse(bodies[at].json));
+      await linkDerived(writer.tx, store, generation, metadata.id, family, dates);
       if (Object.keys(dates).length) metadata[family.entries] = dates;
       else delete metadata[family.entries];
       await writer.tx.put('rows', metadata);
@@ -439,9 +445,9 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
     const updatedAt = now();
     const dirty = !!value._dirty;
     const dates = {};
-    for (const family of DATE_INDEXES) {
-      if (!datesCurrent(store, family) && !(dateBuildCurrent(store, family) && !store[family.build].clearing)) continue;
-      const entries = dateEntries(store[family.indexes], value);
+    for (const family of DERIVED_INDEXES) {
+      if (!derivedCurrent(store, family) && !(derivedBuildCurrent(store, family) && !store[family.build].clearing)) continue;
+      const entries = derivedEntries(family, store[family.indexes], value);
       if (Object.keys(entries).length) dates[family.entries] = entries;
     }
     const carry = {};
@@ -453,8 +459,8 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
     }
     if (old) await unlink(tx, store, generation, old, dates, carry);
     const links = await link(tx, store, generation, key, value, updatedAt, dirty);
-    for (const family of DATE_INDEXES) {
-      if (dates[family.entries]) await linkDates(tx, store, generation, key, family, dates[family.entries], old?.[family.entries]);
+    for (const family of DERIVED_INDEXES) {
+      if (dates[family.entries]) await linkDerived(tx, store, generation, key, family, dates[family.entries], old?.[family.entries]);
     }
     for (const family of CARRY_INDEXES) {
       if (carry[family.entries]) await linkCarryIn(tx, store, generation, key, family, carry[family.entries], old?.[family.entries]);
@@ -727,7 +733,7 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
         if (!store) {
           store = { key, generation: 0, revision: 0, rowCount: 0, bytes: 0, dirtyCount: 0,
             schemaVersion: input.schemaVersion, policy: input.policy, fingerprint: input.cacheFingerprint, schemaFingerprint, ...declared };
-          for (const family of DATE_INDEXES) {
+          for (const family of DERIVED_INDEXES) {
             if (Object.keys(identity[family.indexes]).length) {
               store[family.indexes] = identity[family.indexes];
               store[family.revision] = 0;
@@ -800,23 +806,23 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
             return result;
           });
         }
-        const dateIndex = DATE_INDEXES.find((family) => Object.hasOwn(handle[family.indexes], input.index));
+        const derivedIndex = DERIVED_INDEXES.find((family) => Object.hasOwn(handle[family.indexes], input.index));
         const preserved = handle.options.preserveCacheIndexes === true && Object.hasOwn(handle.indexes, input.index);
-        return await database.transaction(dateIndex || preserved ? 'readwrite' : 'readonly', async (transaction) => {
+        return await database.transaction(derivedIndex || preserved ? 'readwrite' : 'readonly', async (transaction) => {
           let tx = transaction;
           const store = await current(tx, handle, input.expectedEpoch);
-          const fields = dateIndex ? handle[dateIndex.indexes][input.index] : (preserved ? storeIndexes(store) : store.indexes || {})[input.index];
+          const fields = derivedIndex === SPARSE_INDEX ? [] : derivedIndex ? handle[derivedIndex.indexes][input.index] : (preserved ? storeIndexes(store) : store.indexes || {})[input.index];
           let head = input.equals || input.prefix || [];
           const bounded = Object.hasOwn(input, 'lower') || Object.hasOwn(input, 'upper');
           if (!fields || head.length > fields.length || (input.equals && head.length !== fields.length)
             || (bounded && head.length >= fields.length)) throw storageError('unserializable');
-          if (dateIndex === COMPOUND_DATE_INDEX) {
+          if (derivedIndex === COMPOUND_DATE_INDEX) {
             const subject = dateSubject(head[0]);
             if (subject === null) throw storageError('unserializable');
             head = [subject, ...head.slice(1)];
           }
-          const dateHead = dateIndex === COMPOUND_DATE_INDEX ? head.slice(1) : head;
-          if (dateIndex && (!dateHead.every(Number.isFinite)
+          const dateHead = derivedIndex === COMPOUND_DATE_INDEX ? head.slice(1) : head;
+          if (derivedIndex && (!dateHead.every(Number.isFinite)
             || (Object.hasOwn(input, 'lower') && !Number.isFinite(input.lower))
             || (Object.hasOwn(input, 'upper') && !Number.isFinite(input.upper)))) throw storageError('unserializable');
           const base = `${input.index}\u0000`;
@@ -826,10 +832,10 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
             : `${base}${headEncoded}${head.length < fields.length ? '\u0001' : '\u0000'}`;
           const lower = Object.hasOwn(input, 'lower') ? indexValues([input.lower]) : null;
           const upper = Object.hasOwn(input, 'upper') ? indexValues([input.upper]) : null;
-          if (dateIndex) {
-            const indexes = handle[dateIndex.indexes];
-            const rebuild = !datesCurrent(store, dateIndex) || !same(store[dateIndex.indexes], indexes);
-            const ready = await ensureDateIndexes(tx, store, dateIndex, indexes);
+          if (derivedIndex) {
+            const indexes = handle[derivedIndex.indexes];
+            const rebuild = !derivedCurrent(store, derivedIndex) || !same(store[derivedIndex.indexes], indexes);
+            const ready = await ensureDerivedIndexes(tx, store, derivedIndex, indexes);
             if (handle.closed) throw storageError('retired');
             if (!ready) return readFailure('index-building');
             if (rebuild && input.afterKey != null) return readFailure('conflict');
@@ -846,7 +852,7 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
             return (cut === -1 ? rest : rest.slice(0, cut)) <= upper;
           };
           const entries = [];
-          const page = await tx.scan('rows', prefix(handle.owner, handle.namespace, store.generation, dateIndex?.kind ?? INDEX), {
+          const page = await tx.scan('rows', prefix(handle.owner, handle.namespace, store.generation, derivedIndex?.kind ?? INDEX), {
             after: input.afterKey ?? start, limit: input.limit + 1,
           });
           for (const entry of page) {

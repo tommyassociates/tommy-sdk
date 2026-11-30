@@ -16,7 +16,7 @@ function compactOrder(value) {
 const fromCompactOrder = (value) => value.replace(/\u0080[\da-f]{4}|[\x01-\x7f]/g, (unit) => String.fromCharCode(
   unit.length === 1 ? unit.charCodeAt(0) - 1 : Number.parseInt(unit.slice(1), 16)
 ));
-const scopedPosting = (table, key) => table === 'rows' && (key[3] === 'q' || key[3] === 'j');
+const scopedPosting = (table, key) => table === 'rows' && ['q', 'j', 'p'].includes(key[3]);
 const scopeId = '(SELECT id FROM host_scoped_stores WHERE owner = ? AND namespace = ?)';
 const scopeMatch = 'owner = OLD.owner AND namespace = OLD.namespace';
 const deletedScope = `(SELECT id FROM host_scoped_stores WHERE ${scopeMatch})`;

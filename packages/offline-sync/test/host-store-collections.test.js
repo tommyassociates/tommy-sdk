@@ -13,7 +13,7 @@ const testDatabases = [];
 afterAll(async () => { await Promise.all(testDatabases.map(database => database.close())); });
 function openInput({
   storeName = 'chats.rows', policy = 'cache', schemaVersion = 1, indexes, dateIndexes, limits = {}, who = identity(), schemaFingerprint, preserveCacheIndexes,
-  carryInIndex, scopedCarryInIndexes,
+  carryInIndex, scopedCarryInIndexes, sparseIndexes,
 } = {}) {
   return {
     identity: who, storeName, policy, schemaVersion,
@@ -24,6 +24,7 @@ function openInput({
     ...(dateIndexes ? { dateIndexes } : {}),
     ...(carryInIndex ? { carryInIndex } : {}),
     ...(scopedCarryInIndexes ? { scopedCarryInIndexes } : {}),
+    ...(sparseIndexes ? { sparseIndexes } : {}),
     ...(schemaFingerprint !== undefined ? { schemaFingerprint } : {}),
   };
 }
@@ -62,6 +63,51 @@ async function setup(create) {
 }
 
 describe.each(DATABASES)('host store collections on %s', (_name, create) => {
+  it('builds a sparse recurring parent index in bounded batches and reads only members', async () => {
+    const bodyReads = [];
+    const { open, port, database } = await setup(() => {
+      const db = create();
+      return { ...db, transaction: (mode, work) => db.transaction(mode, (tx) => work({
+        ...tx,
+        getMany(table, keys) {
+          if (table === 'rows' && keys[0]?.[3] === 'b') bodyReads.push(keys.length);
+          return typeof tx.getMany === 'function' ? tx.getMany(table, keys) : Promise.all(keys.map((key) => tx.get(table, key)));
+        },
+      })) };
+    });
+    testDatabases.push(database);
+    const storeName = 'workforce.shifts';
+    const sparseIndexes = { recurringParents: { field: 'repeat', values: ['daily', 'weekly', 'monthly', 'yearly'], emptyField: 'parent_id' } };
+    const old = await open({ storeName });
+    const ordinary = Array.from({ length: 205 }, (_, i) => ({ id: String(i + 100), repeat: 'none', parent_id: null }));
+    const parent = { id: '400', repeat: 'weekly', parent_id: null, start_at: '2020-01-01T08:00:00Z', _dirty: true };
+    const child = { ...parent, id: '401', parent_id: '400' };
+    expect((await old.put(ordinary.slice(0, 200))).ok).toBe(true);
+    expect((await old.put([...ordinary.slice(200), parent, child])).ok).toBe(true);
+    await expect(port.open(openInput({ storeName, sparseIndexes, who: identity({ mpId: 'scheduling' }) })))
+      .rejects.toMatchObject({ reason: 'unserializable' });
+    const indexed = await open({ storeName, sparseIndexes });
+    const query = (options) => indexed.query({ index: 'recurringParents', ...options });
+    await expect(query({ prefix: [true] })).resolves.toEqual({ ok: false, reason: 'unserializable' });
+    await expect(query()).resolves.toEqual({ ok: false, reason: 'index-building' });
+    expect(bodyReads.splice(0)).toEqual([100]);
+    const moved = { id: '100', repeat: 'daily' };
+    expect((await old.put([moved])).ok).toBe(true);
+    bodyReads.length = 0;
+    await expect(query()).resolves.toEqual({ ok: false, reason: 'index-building' });
+    expect(bodyReads.splice(0)).toEqual([100]);
+    const first = await query({ limit: 1 });
+    expect(first.rows.map(({ value }) => value)).toEqual([moved]);
+    const next = await query({ limit: 1, afterKey: first.nextKey });
+    expect(next.rows.map(({ value }) => value)).toEqual([parent]);
+    expect(next.nextKey).toBeNull();
+    old.refresh(next);
+    expect((await old.put([{ ...moved, repeat: 'none' }])).ok).toBe(true);
+    bodyReads.length = 0;
+    await expect(query()).resolves.toMatchObject({ rows: [{ value: parent }], nextKey: null });
+    expect(bodyReads).toEqual([1]);
+  });
+
   it('indexes exact carry-in in bounded batches and preserves older declarations and dirty rows', async () => {
     const scans = [];
     const { open, database } = await setup(() => {
