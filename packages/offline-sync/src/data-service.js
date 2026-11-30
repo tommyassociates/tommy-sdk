@@ -1619,12 +1619,15 @@ export function createDataService({
         return { keys, field: method.field, values: missing };
       } : null);
       // Past the store's whole-read bound, the rows this method last answered stand in for the collection.
+      const lastAnswered = async () => {
+        const held = Array.isArray(group.state.keys) ? group.state.keys : [];
+        const rows = await Promise.all(held.map((key) => Promise.resolve().then(() => store.getRaw(String(key))).catch(() => null)));
+        return rows.filter(Boolean);
+      };
       const prunable = async () => {
         try { return await rawRows(store); } catch (error) {
           if (error?.reason !== 'scan-required' || method.strictReceipt === true) throw error;
-          const held = Array.isArray(group.state.keys) ? group.state.keys : [];
-          const rows = await Promise.all(held.map((key) => Promise.resolve().then(() => store.getRaw(String(key))).catch(() => null)));
-          return rows.filter(Boolean);
+          return lastAnswered();
         }
       };
       const unansweredOf = (asked, requested, revision) => (typeof method.prunesWhere === 'function' ? async (records, keyPath, more) => {
@@ -1643,16 +1646,20 @@ export function createDataService({
         );
         const { index, range } = wholeRange(requested, 'method prune');
         const keys = [];
+        const unansweredKeys = (rows) => rows.filter((row) => !answeredKeys.has(String(row[keyPath])) && !row._dirty && covered(row))
+          .map((row) => String(row[keyPath]));
         let cursor = null;
-        do {
-          // eslint-disable-next-line no-await-in-loop
-          const page = await store.query(index, range, { limit: PAGE_ROWS, cursor, raw: true });
-          page.rows.forEach((row) => {
-            const key = String(row[keyPath]);
-            if (!answeredKeys.has(key) && !row._dirty && covered(row)) keys.push(key);
-          });
-          cursor = page.nextCursor;
-        } while (cursor !== null);
+        try {
+          do {
+            // eslint-disable-next-line no-await-in-loop
+            const page = await store.query(index, range, { limit: PAGE_ROWS, cursor, raw: true });
+            keys.push(...unansweredKeys(page.rows));
+            cursor = page.nextCursor;
+          } while (cursor !== null);
+        } catch (error) {
+          if (error?.reason !== 'index-building' || method.strictReceipt === true) throw error;
+          return { keys: unansweredKeys(await lastAnswered()), field: null, values: [], matches: covered };
+        }
         return { keys, field: null, values: [], matches: covered };
       } : null);
       const run = async (asked, ids, isCurrent, afterDeadline = () => false, storing = null) => {

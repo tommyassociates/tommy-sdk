@@ -146,6 +146,7 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
   const storeIndexes = (store) => (store.preservedIndexes
     ? { ...store.indexes, ...store.preservedIndexes } : store.indexes || {});
   const datesCurrent = (store) => store.dateIndexRevision === store.revision;
+  const dateBuildCurrent = (store) => store.dateIndexBuild?.revision === store.revision;
   const preservedCurrent = (store) => store.preservedIndexRevision === store.revision;
   async function unlink(tx, store, generation, metadata, nextDates = {}) {
     const [owner, namespace] = store.key;
@@ -175,35 +176,52 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
     }
   }
   async function ensureDateIndexes(tx, store, indexes) {
-    if (datesCurrent(store) && same(store.dateIndexes, indexes)) return;
+    const sameIndexes = same(store.dateIndexes, indexes);
+    if (datesCurrent(store) && sameIndexes) return true;
     const [owner, namespace] = store.key;
     const { generation } = store;
-    await tx.deletePrefix('rows', prefix(owner, namespace, generation, DATE_INDEX));
-    store.dateIndexes = indexes;
-    const cursor = prefix(owner, namespace, generation, META);
-    let after = null;
-    do {
-      const page = await tx.scan('rows', cursor, { after, limit: SCAN + 1 });
-      const batch = page.slice(0, SCAN);
-      const bodies = await getMany(tx, 'rows', batch.map((row) => rowKey(owner, namespace, generation, BODY, row.id)));
-      const writer = rowWriter(tx, ordered);
-      for (const [at, metadata] of batch.entries()) {
-        if (typeof bodies[at]?.json !== 'string') throw storageError('read-failed');
-        const dates = dateEntries(store, JSON.parse(bodies[at].json));
-        await linkDates(writer.tx, store, generation, metadata.id, dates);
-        if (Object.keys(dates).length) metadata.dateIndex = dates;
-        else delete metadata.dateIndex;
-        await writer.tx.put('rows', metadata);
-      }
+    if (!dateBuildCurrent(store) || !sameIndexes) {
+      store.dateIndexes = indexes;
+      store.dateIndexRevision = null;
+      store.dateIndexBuild = { revision: store.revision, after: null, clearing: true };
+    }
+    const build = store.dateIndexBuild;
+    const writer = rowWriter(tx, ordered);
+    if (build.clearing) {
+      const prior = await tx.scan('rows', prefix(owner, namespace, generation, DATE_INDEX), { limit: SCAN + 1 });
+      for (const row of prior.slice(0, SCAN)) await writer.tx.delete('rows', row.key);
       await writer.settle();
-      after = page.length > SCAN ? batch.at(-1).id : null;
-    } while (after !== null);
+      build.clearing = prior.length > SCAN;
+      if (prior.length) {
+        await tx.put('stores', store);
+        return false;
+      }
+    }
+    const page = await tx.scan('rows', prefix(owner, namespace, generation, META), { after: build.after, limit: SCAN + 1 });
+    const batch = page.slice(0, SCAN);
+    const bodies = await getMany(tx, 'rows', batch.map((row) => rowKey(owner, namespace, generation, BODY, row.id)));
+    for (const [at, metadata] of batch.entries()) {
+      if (typeof bodies[at]?.json !== 'string') throw storageError('read-failed');
+      const dates = dateEntries(store, JSON.parse(bodies[at].json));
+      await linkDates(writer.tx, store, generation, metadata.id, dates);
+      if (Object.keys(dates).length) metadata.dateIndex = dates;
+      else delete metadata.dateIndex;
+      await writer.tx.put('rows', metadata);
+    }
+    await writer.settle();
+    if (page.length > SCAN) {
+      build.after = batch.at(-1).id;
+      await tx.put('stores', store);
+      return false;
+    }
     // Rebuilds touch only derived entries and metadata. Other handles see the new revision.
     const hadPreserved = preservedCurrent(store);
     store.revision = next(store.revision);
     store.dateIndexRevision = store.revision;
     if (hadPreserved) store.preservedIndexRevision = store.revision;
+    delete store.dateIndexBuild;
     await tx.put('stores', store);
+    return true;
   }
   async function ensurePreservedIndexes(tx, store, indexes) {
     if (preservedCurrent(store) && same(store.preservedIndexes, indexes)) return;
@@ -211,6 +229,7 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
     const [owner, namespace] = store.key;
     const { generation } = store;
     const hadDates = datesCurrent(store);
+    const hadDateBuild = dateBuildCurrent(store);
     const metadataPrefix = prefix(owner, namespace, generation, META);
     let after = null;
     do {
@@ -242,6 +261,7 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
     store.revision = next(store.revision);
     store.preservedIndexRevision = store.revision;
     if (hadDates) store.dateIndexRevision = store.revision;
+    if (hadDateBuild) store.dateIndexBuild.revision = store.revision;
     await tx.put('stores', store);
   }
   async function link(tx, store, generation, id, value, updatedAt, dirty) {
@@ -278,7 +298,8 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
     const wireBytes = bytes({ key, value, revision, bytes: valueBytes });
     const updatedAt = now();
     const dirty = !!value._dirty;
-    const dates = datesCurrent(store) ? dateEntries(store, value) : {};
+    const keepDates = datesCurrent(store) || (dateBuildCurrent(store) && !store.dateIndexBuild.clearing);
+    const dates = keepDates ? dateEntries(store, value) : {};
     if (old) await unlink(tx, store, generation, old, dates);
     const links = await link(tx, store, generation, key, value, updatedAt, dirty);
     if (Object.keys(dates).length) await linkDates(tx, store, generation, key, dates, old?.dateIndex);
@@ -547,7 +568,8 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
         }
         if (store && !migration && schemaFingerprint !== null && store.schemaFingerprint !== schemaFingerprint) store.schemaFingerprint = schemaFingerprint;
         if (!store) store = { key, generation: 0, revision: 0, rowCount: 0, bytes: 0, dirtyCount: 0,
-          schemaVersion: input.schemaVersion, policy: input.policy, fingerprint: input.cacheFingerprint, schemaFingerprint, ...declared };
+          schemaVersion: input.schemaVersion, policy: input.policy, fingerprint: input.cacheFingerprint, schemaFingerprint, ...declared,
+          ...(Object.keys(identity.dateIndexes).length ? { dateIndexes: identity.dateIndexes, dateIndexRevision: 0 } : {}) };
         else if (!migration) Object.assign(store, { domainMaxBytes: declared.domainMaxBytes, label, domain: declared.domain });
         if (!migration && extra && Object.keys(extra).length) await ensurePreservedIndexes(tx, store, extra);
         store.touchedAt = now();
@@ -614,7 +636,13 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
             : `${base}${headEncoded}${head.length < fields.length ? '\u0001' : '\u0000'}`;
           const lower = Object.hasOwn(input, 'lower') ? indexValues([input.lower]) : null;
           const upper = Object.hasOwn(input, 'upper') ? indexValues([input.upper]) : null;
-          if (dateIndex) await ensureDateIndexes(tx, store, handle.dateIndexes);
+          if (dateIndex) {
+            const rebuild = !datesCurrent(store) || !same(store.dateIndexes, handle.dateIndexes);
+            const ready = await ensureDateIndexes(tx, store, handle.dateIndexes);
+            if (handle.closed) throw storageError('retired');
+            if (!ready) return readFailure('index-building');
+            if (rebuild && input.afterKey != null) return readFailure('conflict');
+          }
           else if (preserved && Object.hasOwn(store.preservedIndexes || {}, input.index)) {
             await ensurePreservedIndexes(tx, store, store.preservedIndexes);
           }
@@ -704,9 +732,11 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
           store.bytes = totalBytes;
           store.dirtyCount = Math.max(0, dirtyCount);
           const retainedDateIndex = datesCurrent(store);
+          const retainedDateBuild = dateBuildCurrent(store);
           const retainedPreserved = preservedCurrent(store);
           store.revision = next(store.revision);
           if (retainedDateIndex) store.dateIndexRevision = store.revision;
+          if (retainedDateBuild) store.dateIndexBuild.revision = store.revision;
           if (retainedPreserved) store.preservedIndexRevision = store.revision;
           store.touchedAt = now();
           if (input.syncedAt !== undefined) store.syncedAt = input.syncedAt;

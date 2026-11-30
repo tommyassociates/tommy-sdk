@@ -133,6 +133,21 @@ describe('a method read past the store\'s whole-read bound', () => {
     expect(await f.store.getRaw('moved')).toMatchObject({ day: 'd2' });
   });
 
+  it('keeps a scoped refresh usable while the date index is rebuilding', async () => {
+    const f = fixture({ indexed: true });
+    f.answers.set('d1', [{ id: 'a', day: 'd1' }, { id: 'b', day: 'd1' }]);
+    await f.day('d1');
+    await f.data.ingest('shifts', [{ id: 'sibling', day: 'd1' }, { id: 'outside', day: 'd2' }]);
+    f.pastWholeRead();
+    f.later();
+    f.query.mockRejectedValueOnce(new StorageReadError('index-building'));
+    f.answers.set('d1', [{ id: 'a', day: 'd1' }]);
+    await expect(f.day('d1')).resolves.toMatchObject({ state: 'fresh', keys: ['a'] });
+    expect(await f.store.getRaw('b')).toBeUndefined();
+    expect(await f.store.getRaw('sibling')).toMatchObject({ day: 'd1' });
+    expect(await f.store.getRaw('outside')).toMatchObject({ day: 'd2' });
+  });
+
   it('keeps a same-day row refreshed by another writer after the request began', async () => {
     const f = fixture({ indexed: true });
     const prior = { id: 'shift', day: 'd1', note: 'old answer' };

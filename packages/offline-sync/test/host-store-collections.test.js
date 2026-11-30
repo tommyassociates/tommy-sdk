@@ -59,6 +59,45 @@ async function setup(create) {
 }
 
 describe.each(DATABASES)('host store collections on %s', (_name, create) => {
+  it('bounds each date-index activation step and tracks edits behind its cursor', async () => {
+    const bodyReads = [];
+    const { open, database } = await setup(() => {
+      const db = create();
+      return { ...db, transaction: (mode, work) => db.transaction(mode, (tx) => work({
+        ...tx,
+        getMany(table, keys) {
+          if (table === 'rows' && keys[0]?.[3] === 'b') bodyReads.push(keys.length);
+          return typeof tx.getMany === 'function' ? tx.getMany(table, keys) : Promise.all(keys.map((key) => tx.get(table, key)));
+        },
+      })) };
+    });
+    testDatabases.push(database);
+    const storeName = 'workforce.shifts';
+    const old = await open({ storeName });
+    const target = '2026-11-24T00:00:00Z';
+    const history = Array.from({ length: 260 }, (_, i) => ({
+      id: String(i + 100), start_at: i < 2 ? target : '2026-09-01T00:00:00Z',
+      ...(i === 0 ? { _dirty: true } : {}),
+    }));
+    expect((await old.put(history.slice(0, 200))).ok).toBe(true);
+    expect((await old.put(history.slice(200))).ok).toBe(true);
+    const indexed = await open({ storeName, dateIndexes: { byStart: 'start_at' } });
+    const query = () => indexed.query({ index: 'byStart', lower: Date.parse(target), upper: Date.parse(target), limit: 10 });
+    bodyReads.length = 0;
+    await expect(query()).resolves.toEqual({ ok: false, reason: 'index-building' });
+    expect(bodyReads).toEqual([100]);
+
+    const early = { id: '009', start_at: target };
+    expect((await old.put([early, { ...history[1], start_at: '2026-11-25T00:00:00Z' }])).ok).toBe(true);
+    bodyReads.length = 0;
+    await expect(query()).resolves.toEqual({ ok: false, reason: 'index-building' });
+    expect(bodyReads).toEqual([100]);
+    const ready = await query();
+    expect(ready.rows.map(({ value }) => value)).toEqual([early, history[0]]);
+    expect(ready.nextKey).toBeNull();
+    expect((await old.all()).find((row) => row.id === '100')).toEqual(history[0]);
+  });
+
   it('bounds an index read to the requested page and its continuation witness', async () => {
     const scans = [];
     const { open, database } = await setup(() => {
