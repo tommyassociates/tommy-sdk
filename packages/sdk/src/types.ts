@@ -337,7 +337,11 @@ export interface HostCollection<Rec = unknown> {
     onRead?: (notice: ReadNotice) => void;
     onError?: (error: unknown) => void;
   }): () => void;
-  subscribe(callback: (rows: readonly Rec[]) => void, options?: { onError?: (error: unknown) => void }): () => void;
+  subscribe(callback: (rows: readonly Rec[]) => void, options?: {
+    /** Follow changes with an empty payload and without refreshing or reading the collection. */
+    notifyOnly?: boolean;
+    onError?: (error: unknown) => void;
+  }): () => void;
   status(): DataStatus & { complete: boolean };
   refresh(options?: {
     method?: string;
