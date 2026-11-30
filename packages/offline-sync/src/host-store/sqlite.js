@@ -4,6 +4,7 @@ const TABLES = new Set(['owners', 'stores', 'rows']);
 const fields = ['owner', 'namespace', 'generation', 'kind'];
 const encoded = (key) => JSON.stringify(key);
 const ordering = (value) => Array.from({ length: String(value).length }, (_, index) => String(value).charCodeAt(index).toString(16).padStart(4, '0')).join('');
+const rowOrder = (parts) => parts.length === 6 ? parts[4] + '\u0001' + parts[5] : parts.at(-1);
 const tableName = (table) => { if (!TABLES.has(table)) throw storageError('unserializable'); return table; };
 const decoded = (rows) => rows.map((row) => JSON.parse(row.payload));
 function prefixWhere(prefix) {
@@ -102,7 +103,7 @@ export function createSqliteDatabase({ driver, exclusive = false }) {
           async put(table, row) {
             const parts = Array.isArray(row.key) ? row.key : [row.key];
             const json = JSON.stringify(row);
-            await driver.run(`INSERT INTO ${tableName(table)} (key, owner, namespace, generation, kind, row_order, principal, policy, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET owner=excluded.owner, namespace=excluded.namespace, generation=excluded.generation, kind=excluded.kind, row_order=excluded.row_order, principal=excluded.principal, policy=excluded.policy, payload=excluded.payload`, [encoded(row.key), parts[0], parts[1] ?? null, parts[2] ?? null, parts[3] ?? null, ordering(parts.at(-1)), row.principal ?? null, row.policy ?? null, json]);
+            await driver.run(`INSERT INTO ${tableName(table)} (key, owner, namespace, generation, kind, row_order, principal, policy, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET owner=excluded.owner, namespace=excluded.namespace, generation=excluded.generation, kind=excluded.kind, row_order=excluded.row_order, principal=excluded.principal, policy=excluded.policy, payload=excluded.payload`, [encoded(row.key), parts[0], parts[1] ?? null, parts[2] ?? null, parts[3] ?? null, ordering(rowOrder(parts)), row.principal ?? null, row.policy ?? null, json]);
             wrote(table, row.key, json);
           },
           async delete(table, key) {
@@ -125,11 +126,17 @@ export function createSqliteDatabase({ driver, exclusive = false }) {
           },
           async scan(table, prefix, { after = null, limit = 101 } = {}) {
             if (!Number.isInteger(limit) || limit < 1 || limit > 1001) throw storageError('unserializable');
-            const where = prefixWhere(prefix);
+            const nested = table === 'rows' && prefix.length === 5 && prefix[3] === 'c';
+            const leading = nested ? prefix.slice(0, 4) : prefix;
+            const where = prefixWhere(leading);
             const id = encoded([tableName(table), prefix, after, limit]);
             const reusable = heldRows(table) && !written.has(table) && !clearedHeld;
             if (reusable && scans.has(id)) return JSON.parse(scans.get(id));
-            const result = decoded(await driver.query(`SELECT payload FROM ${table} WHERE ${where}${after === null ? '' : ' AND row_order > ?'} ORDER BY row_order LIMIT ?`, [...prefix, ...(after === null ? [] : [ordering(after)]), limit]));
+            const lower = nested ? `${prefix[4]}\u0001${after ?? ''}` : after;
+            const upper = nested ? `${prefix[4]}\u0002` : null;
+            const result = decoded(await driver.query(`SELECT payload FROM ${table} WHERE ${where}${lower === null ? '' : ' AND row_order > ?'}${upper === null ? '' : ' AND row_order < ?'} ORDER BY row_order LIMIT ?`, [
+              ...leading, ...(lower === null ? [] : [ordering(lower)]), ...(upper === null ? [] : [ordering(upper)]), limit,
+            ]));
             if (reusable) remember(scans, id, JSON.stringify(result));
             return result;
           },

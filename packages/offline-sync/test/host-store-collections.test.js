@@ -13,6 +13,7 @@ const testDatabases = [];
 afterAll(async () => { await Promise.all(testDatabases.map(database => database.close())); });
 function openInput({
   storeName = 'chats.rows', policy = 'cache', schemaVersion = 1, indexes, dateIndexes, limits = {}, who = identity(), schemaFingerprint, preserveCacheIndexes,
+  carryInIndex,
 } = {}) {
   return {
     identity: who, storeName, policy, schemaVersion,
@@ -21,6 +22,7 @@ function openInput({
     ...(indexes ? { indexes } : {}),
     ...(preserveCacheIndexes ? { preserveCacheIndexes } : {}),
     ...(dateIndexes ? { dateIndexes } : {}),
+    ...(carryInIndex ? { carryInIndex } : {}),
     ...(schemaFingerprint !== undefined ? { schemaFingerprint } : {}),
   };
 }
@@ -59,6 +61,84 @@ async function setup(create) {
 }
 
 describe.each(DATABASES)('host store collections on %s', (_name, create) => {
+  it('indexes exact carry-in in bounded batches and preserves older declarations and dirty rows', async () => {
+    const scans = [];
+    const { open, database } = await setup(() => {
+      const db = create();
+      return { ...db, transaction: (mode, work) => db.transaction(mode, (tx) => work({
+        ...tx,
+        scan(table, prefix, options) {
+          if (table === 'rows') scans.push([prefix[3], prefix.length, options.limit]);
+          return tx.scan(table, prefix, options);
+        },
+      })) };
+    });
+    testDatabases.push(database);
+    const storeName = 'workforce.shifts';
+    const old = await open({ storeName });
+    const lower = Date.parse('2026-11-23T14:00:00Z');
+    const shift = (id, start, end, extra = {}) => ({
+      id, start_at: new Date(lower + start).toISOString(), end_at: new Date(lower + end).toISOString(), ...extra,
+    });
+    const carry = [shift(1, -200, 0, { _dirty: true }), shift(2, -200000000, 1), shift(3, -10, 40)];
+    const outside = [shift(4, 0, 1), shift(5, -20, -1), ...Array.from({ length: 106 }, (_, i) => shift(i + 6, 50, 60))];
+    expect((await old.put([...carry, ...outside])).ok).toBe(true);
+    const indexed = await open({ storeName, carryInIndex: ['start_at', 'end_at'] });
+    expect(indexed.migration).toBeUndefined();
+    const read = (afterKey) => indexed.query({ index: 'carryIn', lower, limit: 2, afterKey });
+    await expect(read()).resolves.toEqual({ ok: false, reason: 'unavailable' });
+    const page = await read();
+    expect(page.rows).toHaveLength(2);
+    expect(page.nextKey).toBeTruthy();
+    scans.length = 0;
+    const rest = await read(page.nextKey);
+    expect(rest.rows).toHaveLength(1);
+    expect(rest.nextKey).toBeNull();
+    expect([...page.rows, ...rest.rows].map(({ value }) => value).sort((a, b) => a.id - b.id)).toEqual(carry);
+    expect(scans.length).toBeGreaterThan(0);
+    expect(scans.length).toBeLessThanOrEqual(54);
+    expect(scans.every(([kind, depth, limit]) => kind === 'c' && depth === 5 && limit <= 3)).toBe(true);
+    await expect(indexed.query({ index: 'carryIn', lower: lower + 1, afterKey: page.nextKey }))
+      .resolves.toEqual({ ok: false, reason: 'unserializable' });
+    expect((await old.put([shift(2, -200000000, -1)])).ok).toBe(true);
+    expect((await old.remove(['3'])).ok).toBe(true);
+    await expect(read(page.nextKey)).resolves.toEqual({ ok: false, reason: 'conflict' });
+    expect((await read()).rows.map(({ value }) => value)).toEqual([carry[0]]);
+    expect((await old.all()).find((value) => value.id === 1)).toEqual(carry[0]);
+    await expect(old.query({ index: 'carryIn', lower })).resolves.toEqual({ ok: false, reason: 'unserializable' });
+  });
+
+  it('rebuilds carry-in incrementally when a writer from an older runtime misses its postings', async () => {
+    const { open, database } = await setup(create);
+    testDatabases.push(database);
+    const storeName = 'workforce.shifts';
+    const indexed = await open({ storeName, carryInIndex: ['start_at', 'end_at'] });
+    const lower = Date.parse('2026-01-14T00:00:00Z');
+    const query = () => indexed.query({ index: 'carryIn', lower });
+    const original = Array.from({ length: 110 }, (_, index) => ({
+      id: index + 1, start_at: '2026-01-13T18:00:00Z', end_at: '2026-01-14T06:00:00Z',
+    }));
+    expect((await indexed.put(original)).ok).toBe(true);
+    expect((await query()).rows).toHaveLength(100);
+
+    await database.transaction('readwrite', async (tx) => {
+      const [store] = await tx.scan('stores', [], { limit: 1 });
+      // An older runtime updates the canonical body and store revision, but cannot update the new index.
+      const body = await tx.get('rows', [...store.key, store.generation, 'b', '1']);
+      body.json = JSON.stringify({ ...original[0], end_at: '2026-01-13T20:00:00Z' });
+      await tx.put('rows', body);
+      store.revision += 1;
+      await tx.put('stores', store);
+    });
+    for (let step = 0; step < 3; step += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      await expect(query()).resolves.toEqual({ ok: false, reason: 'unavailable' });
+    }
+    const page = await query();
+    const rest = await indexed.query({ index: 'carryIn', lower, afterKey: page.nextKey });
+    expect([...page.rows, ...rest.rows].map(({ key }) => key).sort()).toEqual(original.slice(1).map(({ id }) => String(id)).sort());
+  });
+
   it('bounds each date-index activation step and tracks edits behind its cursor', async () => {
     const bodyReads = [];
     const { open, database } = await setup(() => {

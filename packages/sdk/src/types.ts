@@ -325,6 +325,8 @@ export interface DataStore<Rec = unknown> {
 
 export interface HostCollection<Rec = unknown> {
   read(key?: string | readonly string[] | null): Promise<readonly Rec[] | Rec | readonly (Rec | null)[] | null>;
+  /** Local shift projection with potentially partial coverage. Null means the storage engine lacks the indexes. */
+  readHeldShiftWindow?(window: { startAt: Iso8601; endAt: Iso8601 }): Promise<readonly Rec[] | null>;
   getMany(keys: readonly string[]): Promise<readonly (Rec | null)[]>;
   query(spec?: { index?: string; equals?: readonly string[]; anyOf?: readonly string[]; limit?: number; cursor?: string | null }):
     Promise<{ rows: readonly Rec[]; nextCursor: string | null; complete: boolean }>;

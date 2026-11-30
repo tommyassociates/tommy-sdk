@@ -39,7 +39,31 @@ const META = 'm';
 const BODY = 'b';
 const INDEX = 'x';
 const DATE_INDEX = 'd';
+const CARRY_IN = 'c';
 const LRU = 't';
+const DATE_BIAS = 1n << 53n;
+
+const midpoint = (point, half) => point - point % (half * 2n) + half;
+const nodeKey = (node) => node.toString(16).padStart(14, '0');
+function carryKey(range, entry) {
+  const split = entry.indexOf('\u0001');
+  return [...range, entry.slice(0, split), entry.slice(split + 1)];
+}
+
+function carryEntries(fields, value, id) {
+  const [start, end] = fields.map((field) => Date.parse(value[field]));
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start >= end) return [];
+  const low = BigInt(start) + DATE_BIAS;
+  const high = BigInt(end) + DATE_BIAS;
+  // A shift spans its smallest binary time boundary. Store it once in each
+  // endpoint order; a point lookup only needs boundaries on its own path.
+  const half = 1n << BigInt((low ^ high).toString(2).length - 1);
+  const node = nodeKey(midpoint(low, half));
+  return [
+    `start${node}\u0001${indexValues([start])}\u0000${id}`,
+    `end${node}\u0001${indexValues([end])}\u0000${id}`,
+  ];
+}
 
 // Normalized read rows, shared by selectors, never by authority checks.
 function createReadProjection(maxEntries) {
@@ -148,7 +172,7 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
   const datesCurrent = (store) => store.dateIndexRevision === store.revision;
   const dateBuildCurrent = (store) => store.dateIndexBuild?.revision === store.revision;
   const preservedCurrent = (store) => store.preservedIndexRevision === store.revision;
-  async function unlink(tx, store, generation, metadata, nextDates = {}) {
+  async function unlink(tx, store, generation, metadata, nextDates = {}, nextCarry = []) {
     const [owner, namespace] = store.key;
     for (const [name, encoded] of Object.entries(metadata.index || {})) {
       await tx.delete('rows', rowKey(owner, namespace, generation, INDEX, indexEntry(name, encoded, metadata.id)));
@@ -156,6 +180,10 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
     for (const [name, encoded] of Object.entries(metadata.dateIndex || {})) {
       if (same(nextDates[name], encoded)) continue;
       await tx.delete('rows', rowKey(owner, namespace, generation, DATE_INDEX, indexEntry(name, encoded, metadata.id)));
+    }
+    const carryRange = prefix(owner, namespace, generation, CARRY_IN);
+    for (const entry of metadata.carryIn || []) {
+      if (!nextCarry.includes(entry)) await tx.delete('rows', carryKey(carryRange, entry));
     }
     if (metadata.lru !== undefined) await tx.delete('rows', rowKey(owner, namespace, generation, LRU, metadata.lru));
   }
@@ -174,6 +202,79 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
       if (same(previousDates[name], encoded)) continue;
       await tx.put('rows', { key: rowKey(owner, namespace, generation, DATE_INDEX, indexEntry(name, encoded, id)), target: id });
     }
+  }
+  async function linkCarryIn(tx, store, generation, id, entries, previous = []) {
+    const range = prefix(...store.key, generation, CARRY_IN);
+    for (const entry of entries) {
+      if (!previous.includes(entry)) await tx.put('rows', { key: carryKey(range, entry), target: id });
+    }
+  }
+  async function advanceCarryIn(tx, store, fields) {
+    if (store.carryInIndex && !same(store.carryInIndex.fields, fields)) throw storageError('unavailable');
+    if (store.carryInIndex?.revision !== store.revision) {
+      store.carryInIndex = { fields, revision: store.revision, cursor: null, ready: false, clearing: true };
+    }
+    const index = store.carryInIndex;
+    if (index.ready) return true;
+    if (index.clearing) {
+      const prior = await tx.scan('rows', prefix(...store.key, store.generation, CARRY_IN), { limit: SCAN + 1 });
+      for (const row of prior.slice(0, SCAN)) await tx.delete('rows', row.key);
+      index.clearing = prior.length > SCAN;
+      if (index.clearing) {
+        await tx.put('stores', store);
+        return false;
+      }
+    }
+    const metadata = await tx.scan('rows', prefix(...store.key, store.generation, META), { after: index.cursor, limit: SCAN + 1 });
+    const batch = metadata.slice(0, SCAN);
+    const bodies = await getMany(tx, 'rows', batch.map((row) => rowKey(...store.key, store.generation, BODY, row.id)));
+    const writer = rowWriter(tx, ordered);
+    for (const [at, row] of batch.entries()) {
+      if (typeof bodies[at]?.json !== 'string') throw storageError('read-failed');
+      const entries = carryEntries(fields, JSON.parse(bodies[at].json), row.id);
+      await linkCarryIn(writer.tx, store, store.generation, row.id, entries);
+      if (entries.length) row.carryIn = entries;
+      else delete row.carryIn;
+      await writer.tx.put('rows', row);
+    }
+    await writer.settle();
+    index.ready = metadata.length <= SCAN;
+    index.cursor = index.ready ? null : batch.at(-1).id;
+    await tx.put('stores', store);
+    return index.ready;
+  }
+  async function carryInPage(tx, handle, store, input) {
+    const { lower, limit, afterKey } = input;
+    let cursor = null;
+    if (afterKey != null) {
+      try { cursor = JSON.parse(afterKey); } catch (_) { throw storageError('unserializable'); }
+      if (!Array.isArray(cursor) || cursor.length !== 4 || cursor[0] !== lower || !integer(cursor[1])
+        || !integer(cursor[2]) || cursor[2] > 53 || typeof cursor[3] !== 'string') throw storageError('unserializable');
+      if (cursor[1] !== store.revision) throw storageError('conflict');
+    }
+    if (!await advanceCarryIn(tx, store, handle.carryInIndex)) return readFailure('unavailable');
+    const range = prefix(handle.owner, handle.namespace, store.generation, CARRY_IN);
+    const point = BigInt(lower) + DATE_BIAS;
+    const time = indexValues([lower]);
+    const entries = [];
+    for (let level = cursor?.[2] ?? 0; level <= 53 && entries.length <= limit; level += 1) {
+      const node = midpoint(point, 1n << BigInt(level));
+      const early = point < node;
+      const head = `${early ? 'start' : 'end'}${nodeKey(node)}`;
+      const resumed = cursor?.[2] === level ? cursor[3] : null;
+      if (resumed !== null && !/^n[0-9a-f]{16}\u0000[\s\S]+$/.test(resumed)) throw storageError('unserializable');
+      const page = await tx.scan('rows', [...range, head], { after: resumed ?? (early ? null : time), limit: limit + 1 - entries.length });
+      for (const entry of page) {
+        const key = entry.key[5];
+        if (early && key >= time) break;
+        entries.push({ id: entry.target, cursor: JSON.stringify([lower, store.revision, level, key]) });
+      }
+    }
+    const rows = await getMany(tx, 'rows', entries.map(({ id }) => rowKey(handle.owner, handle.namespace, store.generation, META, id)));
+    if (rows.some((row) => !row)) throw storageError('read-failed');
+    return readRows(tx, handle, store, rows.map((row, i) => ({ ...row, cursor: entries[i].cursor })), {
+      limit, keyed: false, metadataOnly: false, cursorOf: (row) => row.cursor, includeAged: input.includeAged === true,
+    });
   }
   async function ensureDateIndexes(tx, store, indexes) {
     const sameIndexes = same(store.dateIndexes, indexes);
@@ -216,9 +317,11 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
     }
     // Rebuilds touch only derived entries and metadata. Other handles see the new revision.
     const hadPreserved = preservedCurrent(store);
+    const hadCarry = store.carryInIndex?.revision === store.revision;
     store.revision = next(store.revision);
     store.dateIndexRevision = store.revision;
     if (hadPreserved) store.preservedIndexRevision = store.revision;
+    if (hadCarry) store.carryInIndex.revision = store.revision;
     delete store.dateIndexBuild;
     await tx.put('stores', store);
     return true;
@@ -230,6 +333,7 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
     const { generation } = store;
     const hadDates = datesCurrent(store);
     const hadDateBuild = dateBuildCurrent(store);
+    const hadCarry = store.carryInIndex?.revision === store.revision;
     const metadataPrefix = prefix(owner, namespace, generation, META);
     let after = null;
     do {
@@ -262,6 +366,7 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
     store.preservedIndexRevision = store.revision;
     if (hadDates) store.dateIndexRevision = store.revision;
     if (hadDateBuild) store.dateIndexBuild.revision = store.revision;
+    if (hadCarry) store.carryInIndex.revision = store.revision;
     await tx.put('stores', store);
   }
   async function link(tx, store, generation, id, value, updatedAt, dirty) {
@@ -300,12 +405,16 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
     const dirty = !!value._dirty;
     const keepDates = datesCurrent(store) || (dateBuildCurrent(store) && !store.dateIndexBuild.clearing);
     const dates = keepDates ? dateEntries(store, value) : {};
-    if (old) await unlink(tx, store, generation, old, dates);
+    const index = store.carryInIndex;
+    const carry = index?.revision === store.revision && !index.clearing ? carryEntries(index.fields, value, key) : [];
+    if (old) await unlink(tx, store, generation, old, dates, carry);
     const links = await link(tx, store, generation, key, value, updatedAt, dirty);
     if (Object.keys(dates).length) await linkDates(tx, store, generation, key, dates, old?.dateIndex);
+    if (carry.length) await linkCarryIn(tx, store, generation, key, carry, old?.carryIn);
     await tx.put('rows', { key: rowKey(owner, namespace, generation, META, key), id: key, revision, bytes: valueBytes, wireBytes, dirty, updatedAt,
       ...(Object.keys(links.index).length ? { index: links.index } : {}), ...(links.lru !== undefined ? { lru: links.lru } : {}),
       ...(Object.keys(dates).length ? { dateIndex: dates } : {}),
+      ...(carry.length ? { carryIn: carry } : {}),
       ...(syncedAt !== undefined ? { syncedAt } : {}) });
     await tx.put('rows', { key: rowKey(owner, namespace, generation, BODY, key), json });
     return { valueBytes, dirty };
@@ -567,10 +676,12 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
           }
         }
         if (store && !migration && schemaFingerprint !== null && store.schemaFingerprint !== schemaFingerprint) store.schemaFingerprint = schemaFingerprint;
-        if (!store) store = { key, generation: 0, revision: 0, rowCount: 0, bytes: 0, dirtyCount: 0,
-          schemaVersion: input.schemaVersion, policy: input.policy, fingerprint: input.cacheFingerprint, schemaFingerprint, ...declared,
-          ...(Object.keys(identity.dateIndexes).length ? { dateIndexes: identity.dateIndexes, dateIndexRevision: 0 } : {}) };
-        else if (!migration) Object.assign(store, { domainMaxBytes: declared.domainMaxBytes, label, domain: declared.domain });
+        if (!store) {
+          store = { key, generation: 0, revision: 0, rowCount: 0, bytes: 0, dirtyCount: 0,
+            schemaVersion: input.schemaVersion, policy: input.policy, fingerprint: input.cacheFingerprint, schemaFingerprint, ...declared };
+          if (Object.keys(identity.dateIndexes).length) Object.assign(store, { dateIndexes: identity.dateIndexes, dateIndexRevision: 0 });
+          if (identity.carryInIndex) store.carryInIndex = { fields: identity.carryInIndex, revision: 0, cursor: null, ready: true };
+        } else if (!migration) Object.assign(store, { domainMaxBytes: declared.domainMaxBytes, label, domain: declared.domain });
         if (!migration && extra && Object.keys(extra).length) await ensurePreservedIndexes(tx, store, extra);
         store.touchedAt = now();
         await cacheCapacity(tx, store, store.bytes);
@@ -616,6 +727,16 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
       if (!validateQuery(input)) return readFailure('unserializable');
       try {
         const handle = getHandle(input.handle);
+        if (handle.carryInIndex && input.index === 'carryIn') {
+          if (!Number.isSafeInteger(input.lower) || Math.abs(input.lower) > 8.64e15
+            || ['equals', 'prefix', 'upper'].some((key) => Object.hasOwn(input, key))) throw storageError('unserializable');
+          return await database.transaction('readwrite', async (tx) => {
+            const store = await current(tx, handle, input.expectedEpoch);
+            const result = await carryInPage(tx, handle, store, input);
+            if (handle.closed) throw storageError('retired');
+            return result;
+          });
+        }
         const dateIndex = Object.hasOwn(handle.dateIndexes, input.index);
         const preserved = handle.options.preserveCacheIndexes === true && Object.hasOwn(handle.indexes, input.index);
         return await database.transaction(dateIndex || preserved ? 'readwrite' : 'readonly', async (transaction) => {
@@ -642,8 +763,7 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
             if (handle.closed) throw storageError('retired');
             if (!ready) return readFailure('index-building');
             if (rebuild && input.afterKey != null) return readFailure('conflict');
-          }
-          else if (preserved && Object.hasOwn(store.preservedIndexes || {}, input.index)) {
+          } else if (preserved && Object.hasOwn(store.preservedIndexes || {}, input.index)) {
             await ensurePreservedIndexes(tx, store, store.preservedIndexes);
           }
           tx = projection.wrap(tx, store, handle.epoch);
@@ -734,10 +854,12 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
           const retainedDateIndex = datesCurrent(store);
           const retainedDateBuild = dateBuildCurrent(store);
           const retainedPreserved = preservedCurrent(store);
+          const retainedCarryIn = store.carryInIndex?.revision === store.revision;
           store.revision = next(store.revision);
           if (retainedDateIndex) store.dateIndexRevision = store.revision;
           if (retainedDateBuild) store.dateIndexBuild.revision = store.revision;
           if (retainedPreserved) store.preservedIndexRevision = store.revision;
+          if (retainedCarryIn) store.carryInIndex.revision = store.revision;
           store.touchedAt = now();
           if (input.syncedAt !== undefined) store.syncedAt = input.syncedAt;
           await tx.put('stores', store);
