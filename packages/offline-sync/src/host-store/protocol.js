@@ -1,6 +1,6 @@
 export const HOST_STORE_VERSION = 1;
 // A host without a feature (an older desktop engine) is never sent its inputs.
-export const HOST_STORE_FEATURES = Object.freeze(['collections', 'indexes', 'eviction', 'migration', 'inspect', 'purge', 'synced-at', 'schema-fingerprint', 'aged-reads', 'open-epoch', 'subject-retire', 'synced-commit', 'atomic-batch-256']);
+export const HOST_STORE_FEATURES = Object.freeze(['collections', 'indexes', 'eviction', 'migration', 'inspect', 'purge', 'synced-at', 'schema-fingerprint', 'aged-reads', 'open-epoch', 'subject-retire', 'synced-commit', 'atomic-batch-256', 'read-expiry', 'date-indexes', 'whole-read-bounds', 'preserve-cache-indexes', 'carry-in-index', 'compound-date-indexes', 'scoped-carry-in-indexes', 'sparse-indexes']);
 export const HOST_STORE_DATABASE = 'tommy-host-store-v2';
 export const MAX_ROWS = 100;
 export const MAX_COMMIT_ROWS = 256;
@@ -90,6 +90,19 @@ export function validateIndexes(indexes) {
     return [name, [...list]];
   }).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
 }
+function validateSparseIndexes(indexes) {
+  if (indexes === undefined) return {};
+  if (!record(indexes) || Object.keys(indexes).length > MAX_INDEXES) throw storageError('unserializable');
+  return Object.fromEntries(Object.keys(indexes).sort().map((name) => {
+    const rule = indexes[name];
+    if (!INDEX_NAME.test(name) || !closed(rule, ['field', 'emptyField', 'values'])
+      || ![rule.field, rule.emptyField].every((field) => typeof field === 'string' && INDEX_FIELD.test(field))
+      || rule.field === rule.emptyField || !Array.isArray(rule.values) || !rule.values.length || rule.values.length > 16
+      || !Array.from(rule.values).every((value) => typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value))
+      || new Set(rule.values).size !== rule.values.length) throw storageError('unserializable');
+    return [name, { field: rule.field, emptyField: rule.emptyField, values: [...rule.values].sort() }];
+  }));
+}
 function sortableNumber(value) {
   const view = new DataView(new ArrayBuffer(8));
   view.setFloat64(0, value === 0 ? 0 : value);
@@ -137,7 +150,7 @@ export function ownerKey(identity) {
   return JSON.stringify([identity.authorityOrigin, identity.viewerId, identity.accountType, identity.accountId, identity.subjectKey]);
 }
 export function validateOpen(input) {
-  if (!closed(input, ['identity', 'storeName', 'policy', 'schemaVersion', 'cacheFingerprint', 'limits'], ['indexes', 'schemaFingerprint', 'expectedEpoch'])
+  if (!closed(input, ['identity', 'storeName', 'policy', 'schemaVersion', 'cacheFingerprint', 'limits'], ['indexes', 'schemaFingerprint', 'expectedEpoch', 'dateIndexes', 'preserveCacheIndexes', 'carryInIndex', 'scopedCarryInIndexes', 'sparseIndexes'])
     || (input.expectedEpoch !== undefined && !integer(input.expectedEpoch))
     || (input.schemaFingerprint !== undefined && input.schemaFingerprint !== null
       && (typeof input.schemaFingerprint !== 'string' || !input.schemaFingerprint || input.schemaFingerprint.length > 128))
@@ -155,15 +168,46 @@ export function validateOpen(input) {
   const evict = input.limits.evict || 'none';
   if (evict === 'lru' && input.policy !== 'cache') throw storageError('unserializable');
   if ((input.limits.domainMaxBytes ?? null) !== null && (evict !== 'lru' || !input.storeName.includes('.'))) throw storageError('unserializable');
+  if (input.preserveCacheIndexes !== undefined && (input.preserveCacheIndexes !== true
+    || input.policy !== 'cache' || input.identity?.mpId !== HOST_DATA_MP_ID)) throw storageError('unserializable');
   const indexes = validateIndexes(input.indexes);
+  const dates = validateIndexes(input.dateIndexes);
+  const scopedCarryInIndexes = validateIndexes(input.scopedCarryInIndexes);
+  const sparseIndexes = validateSparseIndexes(input.sparseIndexes);
+  const carryInIndex = input.carryInIndex;
+  const indexCount = Object.keys(indexes).length + Object.keys(dates).length
+    + Object.keys(scopedCarryInIndexes).length + Object.keys(sparseIndexes).length + (carryInIndex === undefined ? 0 : 1);
+  if (indexCount > MAX_INDEXES) throw storageError('unserializable');
+  if (Object.keys(dates).length && (input.policy !== 'cache' || input.identity?.mpId !== HOST_DATA_MP_ID
+    || Object.entries(dates).some(([name, fields]) => fields.length > 2 || new Set(fields).size !== fields.length
+      || Object.hasOwn(indexes, name)))) throw storageError('unserializable');
+  if (carryInIndex !== undefined && (input.policy !== 'cache' || input.identity?.mpId !== HOST_DATA_MP_ID
+    || !Array.isArray(carryInIndex) || carryInIndex.length !== 2 || new Set(carryInIndex).size !== 2
+    || !Array.from(carryInIndex).every((field) => typeof field === 'string' && INDEX_FIELD.test(field))
+    || Object.hasOwn(indexes, 'carryIn') || Object.hasOwn(dates, 'carryIn'))) throw storageError('unserializable');
+  if (Object.keys(scopedCarryInIndexes).length && (input.policy !== 'cache' || input.identity?.mpId !== HOST_DATA_MP_ID
+    || Object.entries(scopedCarryInIndexes).some(([name, fields]) => name === 'carryIn' || fields.length !== 3
+      || new Set(fields).size !== 3 || Object.hasOwn(indexes, name) || Object.hasOwn(dates, name)))) throw storageError('unserializable');
+  if (Object.keys(sparseIndexes).length && (input.policy !== 'cache' || input.identity?.mpId !== HOST_DATA_MP_ID
+    || Object.keys(sparseIndexes).some((name) => name === 'carryIn'
+      || [indexes, dates, scopedCarryInIndexes].some((family) => Object.hasOwn(family, name))))) throw storageError('unserializable');
   return { namespace: JSON.stringify([identityKey(input.identity), input.storeName]), owner: ownerKey(input.identity),
-    indexes, evict, domainMaxBytes: input.limits.domainMaxBytes ?? null };
+    indexes, dateIndexes: Object.fromEntries(Object.entries(dates).filter(([, fields]) => fields.length === 1)),
+    compoundDateIndexes: Object.fromEntries(Object.entries(dates).filter(([, fields]) => fields.length === 2)),
+    carryInIndex: carryInIndex?.slice(), scopedCarryInIndexes, sparseIndexes, evict, domainMaxBytes: input.limits.domainMaxBytes ?? null };
 }
 export function validateRead(input) {
-  if (!closed(input, ['handle', 'expectedEpoch'], ['keys', 'afterKey', 'limit', 'metadataOnly', 'includeAged'])
+  if (!closed(input, ['handle', 'expectedEpoch'], ['keys', 'afterKey', 'limit', 'metadataOnly', 'includeAged', 'includeExpiry', 'wholeReadLimits'])
     || !integer(input.expectedEpoch) || (input.metadataOnly !== undefined && typeof input.metadataOnly !== 'boolean')
-    || (input.includeAged !== undefined && typeof input.includeAged !== 'boolean')) return false;
+    || (input.includeAged !== undefined && typeof input.includeAged !== 'boolean')
+    || (input.includeExpiry !== undefined && typeof input.includeExpiry !== 'boolean')) return false;
+  if (input.wholeReadLimits !== undefined) {
+    const bounds = input.wholeReadLimits;
+    if (Object.hasOwn(input, 'keys') || input.afterKey !== null || !closed(bounds, ['rows', 'bytes'])
+      || !integer(bounds.rows) || bounds.rows < 1 || !integer(bounds.bytes) || bounds.bytes < 1) return false;
+  }
   if (Object.hasOwn(input, 'keys')) return !Object.hasOwn(input, 'afterKey') && !Object.hasOwn(input, 'limit')
+    && !Object.hasOwn(input, 'includeExpiry')
     && Array.isArray(input.keys) && input.keys.length <= MAX_ROWS && input.keys.every(keyValid) && new Set(input.keys).size === input.keys.length;
   return (input.afterKey === null || keyValid(input.afterKey)) && Number.isInteger(input.limit) && input.limit > 0 && input.limit <= MAX_ROWS;
 }

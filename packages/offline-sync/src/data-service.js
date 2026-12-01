@@ -1,7 +1,7 @@
 import {
   reconcileFetched, windowKeyOf, previousByKey, reportRejected,
 } from './reconcile.js';
-import { copyStorageRow, isOwnCopy } from './transactional-store.js'; // eslint-disable-line import/extensions
+import { copyStorageRow, isOwnCopy, StorageReadError } from './transactional-store.js'; // eslint-disable-line import/extensions
 import { boundedBatches } from './bytes.js';
 import { storeMutationOrigin, withStoreMutationOrigin } from './store-mutation-origin.js';
 import createTargetStateBudget from './target-state-budget.js'; // eslint-disable-line import/extensions
@@ -145,19 +145,29 @@ function queryLimit(limit) {
   return limit;
 }
 
-async function queryPages(store, index, range, { limit = 50, cursor: start = null, raw = false } = {}) {
+async function queryPages(store, index, range, { limit = 50, cursor: start = null, raw = false, consistent = false } = {}) {
   queryLimit(limit);
   const rows = [];
   let cursor = start;
   let complete = false;
+  let snapshot = null;
   do {
     // eslint-disable-next-line no-await-in-loop
-    const page = await store.query(index, range, { limit: Math.min(PAGE_ROWS, limit - rows.length), cursor, ...(raw ? { raw: true } : {}) });
+    const page = await store.query(index, range, { limit: Math.min(PAGE_ROWS, limit - rows.length), cursor,
+      ...(raw ? { raw: true } : {}), ...(consistent ? { consistent: true } : {}) });
+    if (consistent) {
+      const version = page.snapshot;
+      if (!Number.isSafeInteger(version?.epoch) || !Number.isSafeInteger(version?.storeRevision)) throw new StorageReadError('unavailable');
+      if (snapshot && (snapshot.epoch !== version.epoch || snapshot.storeRevision !== version.storeRevision)) {
+        throw new StorageReadError('conflict');
+      }
+      snapshot = version;
+    }
     rows.push(...page.rows);
     complete = page.complete;
     cursor = page.complete ? null : page.nextCursor;
   } while (cursor !== null && rows.length < limit);
-  return { rows, nextCursor: complete ? null : cursor, complete };
+  return { rows, nextCursor: complete ? null : cursor, complete, ...(consistent ? { snapshot } : {}) };
 }
 const RANGE_FIELDS = new Set(['index', 'equals', 'prefix', 'lower', 'upper']);
 function wholeRange(spec, operation) {
@@ -176,6 +186,23 @@ async function rangeKeys(store, keyPath, { index, range }) {
     const page = await store.query(index, range, { limit: PAGE_ROWS, cursor, raw: true });
     page.rows.forEach((row) => keys.push({ key: String(row[keyPath]), dirty: !!row._dirty }));
     cursor = page.complete ? null : page.nextCursor;
+  } while (cursor !== null);
+  return keys;
+}
+async function wholePurgeKeys(store, keyPath) {
+  const entry = (row) => ({ key: String(row[keyPath]), dirty: !!row._dirty });
+  try {
+    return (await rawRows(store)).map(entry);
+  } catch (error) {
+    if (error?.reason !== 'scan-required' || typeof store.scanRaw !== 'function') throw error;
+  }
+  const keys = [];
+  let cursor = null;
+  do {
+    // eslint-disable-next-line no-await-in-loop
+    const page = await store.scanRaw({ limit: PAGE_ROWS, cursor });
+    page.rows.forEach((row) => keys.push(entry(row)));
+    cursor = page.nextCursor;
   } while (cursor !== null);
   return keys;
 }
@@ -200,7 +227,7 @@ function checkRead(read) {
 export const MAX_METHOD_IDS = 200;
 export const MAX_METHOD_ROWS = 5000;
 export const MAX_METHOD_GONE = 5000;
-export const METHOD_PARAM_TYPES = Object.freeze(['ids', 'id', 'string', 'date', 'boolean', 'page']);
+export const METHOD_PARAM_TYPES = Object.freeze(['ids', 'id', 'string', 'opaque', 'date', 'boolean', 'page']);
 export const METHOD_SHARE_MS = 30 * 1000;
 const METHOD_FRESH_KEPT = 5000;
 const METHOD_GROUPS_KEPT = 500;
@@ -216,7 +243,7 @@ function checkMethods(methods) {
   Object.entries(methods).forEach(([name, method]) => {
     if (!METHOD_NAME.test(name)) refuse(`'${name}' is not a method name`);
     if (!method || typeof method !== 'object' || typeof method.fetch !== 'function') refuse(`'${name}' needs a fetch`);
-    const known = ['params', 'fetch', 'batch', 'field', 'cadenceMs', 'available', 'prunesWhere', 'strictReceipt'];
+    const known = ['params', 'fetch', 'batch', 'field', 'cadenceMs', 'available', 'prunesWhere', 'pruneQuery', 'strictReceipt', 'retainHeldKeys', 'retainHeldRevisions'];
     if (Object.keys(method).some((field) => !known.includes(field))) refuse(`'${name}' takes ${known.join(', ')} only`);
     const { params } = method;
     if (!params || typeof params !== 'object' || Array.isArray(params)) refuse(`'${name}' needs its params`);
@@ -224,8 +251,11 @@ function checkMethods(methods) {
       if (!METHOD_NAME.test(param.replace(/_/g, 'x'))) refuse(`'${name}.${param}' is not a param name`);
       if (!spec || !METHOD_PARAM_TYPES.includes(spec.type)) refuse(`'${name}.${param}' needs a type (${METHOD_PARAM_TYPES.join(', ')})`);
       if (Object.keys(spec).some((field) => !['type', 'max', 'optional'].includes(field))) refuse(`'${name}.${param}' takes type, max, optional only`);
+      if (spec.type === 'opaque') {
+        if (!Number.isSafeInteger(spec.max) || spec.max < 1 || spec.max > 8192) refuse(`'${name}.${param}' needs a byte limit between 1 and 8192`);
+      }
       const ceiling = spec.type === 'ids' ? MAX_METHOD_IDS : MAX_METHOD_STRING;
-      if (spec.max !== undefined && (!['ids', 'string'].includes(spec.type) || !Number.isSafeInteger(spec.max) || spec.max < 1 || spec.max > ceiling)) {
+      if (spec.type !== 'opaque' && spec.max !== undefined && (!['ids', 'string'].includes(spec.type) || !Number.isSafeInteger(spec.max) || spec.max < 1 || spec.max > ceiling)) {
         refuse(`'${name}.${param}.max' is for ids (1 to ${MAX_METHOD_IDS}) or a string (1 to ${MAX_METHOD_STRING})`);
       }
       if (spec.optional !== undefined && typeof spec.optional !== 'boolean') refuse(`'${name}.${param}.optional' must be a boolean`);
@@ -234,9 +264,18 @@ function checkMethods(methods) {
     if (method.cadenceMs !== undefined && !(Number.isFinite(method.cadenceMs) && method.cadenceMs >= 0)) refuse(`'${name}.cadenceMs' must be a duration`);
     if (method.field !== undefined && (!method.batch || typeof method.field !== 'string' || !method.field)) refuse(`'${name}.field' names the row field a batched method's ids name`);
     if (method.prunesWhere !== undefined && (typeof method.prunesWhere !== 'function' || method.batch)) refuse(`'${name}.prunesWhere' is a row predicate of a method that is not batched`);
+    if (method.pruneQuery !== undefined && (typeof method.pruneQuery !== 'function' || !method.prunesWhere || method.strictReceipt)) {
+      refuse(`'${name}.pruneQuery' needs a non-strict method with a prune predicate`);
+    }
     if (method.available !== undefined && typeof method.available !== 'function') refuse(`'${name}.available' must be a function`);
     if (method.strictReceipt !== undefined && (typeof method.strictReceipt !== 'boolean' || method.batch)) {
       refuse(`'${name}.strictReceipt' is a boolean for a method that is not batched`);
+    }
+    if (method.retainHeldKeys !== undefined && (typeof method.retainHeldKeys !== 'boolean' || method.batch)) {
+      refuse(`'${name}.retainHeldKeys' is a boolean for a method without a batch`);
+    }
+    if (method.retainHeldRevisions !== undefined && (typeof method.retainHeldRevisions !== 'boolean' || !method.retainHeldKeys)) {
+      refuse(`'${name}.retainHeldRevisions' needs retained held keys`);
     }
   });
 }
@@ -273,6 +312,9 @@ function methodParams(collection, name, method, given) {
       const id = methodId(value);
       if (id === null) refuse(`'${param}' is not an id`);
       out[param] = id;
+    } else if (spec.type === 'opaque') {
+      if (typeof value !== 'string' || value.length > spec.max || new TextEncoder().encode(value).length > spec.max) refuse(`'${param}' exceeds its opaque string budget`);
+      out[param] = value;
     } else if (spec.type === 'string') {
       const max = spec.max || MAX_METHOD_STRING;
       if (typeof value !== 'string' || !value.trim() || value.trim().length > max) refuse(`'${param}' must be a string of 1 to ${max} characters`);
@@ -292,8 +334,11 @@ function methodParams(collection, name, method, given) {
 }
 export const MAX_ANY_OF = 500;
 function checkQuery(spec = {}) {
-  const { index, limit = 50, cursor = null, where, raw: _raw, ...range } = spec;
+  const { index, limit = 50, cursor = null, where, raw: _raw, consistent = false, ...range } = spec;
   queryLimit(limit);
+  if (typeof consistent !== 'boolean' || (consistent && (!index || cursor !== null || range.anyOf !== undefined))) {
+    throw serviceError('query: consistent requires one indexed range without a cursor', 'DATA_INVALID');
+  }
   if (range.anyOf !== undefined) {
     if (!Array.isArray(range.anyOf) || range.anyOf.length > MAX_ANY_OF
       || range.anyOf.some((value) => value === null || value === undefined || (typeof value === 'object' && !Array.isArray(value)))) {
@@ -309,7 +354,7 @@ function checkQuery(spec = {}) {
 }
 async function runQuery(store, keyPath, spec = {}) {
   checkQuery(spec);
-  const { index, limit = 50, cursor = null, where, raw = false, ...range } = spec;
+  const { index, limit = 50, cursor = null, where, raw = false, consistent = false, ...range } = spec;
   if (index && Array.isArray(range.anyOf)) {
     const keyOf = (row) => String(row[keyPath]);
     const seen = new Set();
@@ -337,7 +382,7 @@ async function runQuery(store, keyPath, spec = {}) {
     return { rows: rows.map(raw === true ? copyRow : clean), nextCursor: null, complete };
   }
   if (index) {
-    const page = await queryPages(store, index, range, { limit, cursor, raw: raw === true });
+    const page = await queryPages(store, index, range, { limit, cursor, raw: raw === true, consistent });
     return { ...page, rows: page.rows.map(raw === true ? copyRow : clean) };
   }
   const all = raw === true && store.getAllRaw ? await store.getAllRaw() : await store.getAll();
@@ -371,6 +416,7 @@ export function createDataService({
   foreground = () => true,
   backgroundCadence = () => 1,
   sourceMeta = createMemorySourceMeta(),
+  retainedMethodKeys = null,
 } = {}) {
   if (typeof resolve !== 'function') throw serviceError('createDataService: resolve(collection) is required', 'DATA_INVALID');
   // Background work: never reported by the request layer.
@@ -683,10 +729,10 @@ export function createDataService({
     });
   }
   const offOrphanFeed = feed?.subscribe((event) => dropOrphaned(event));
-  function removeRow({ label, store, key, force, origin = null }) {
+  function removeRow({ label, store, key, force, origin = null, preserve = null }) {
     return serial(`${label}:${key}`, async () => {
       const row = await store.getRaw(key);
-      if (!row || (!force && row._dirty)) return false;
+      if (!row || (!force && row._dirty) || preserve?.(row)) return false;
       try {
         await store.delete(key, withStoreMutationOrigin({ silent: true, ...(Number.isSafeInteger(row._rev) ? { expectedRevision: row._rev } : {}) }, origin));
       } catch (error) {
@@ -697,17 +743,18 @@ export function createDataService({
       return true;
     });
   }
-  async function removeRows({ label, store, keys, force, origin = null }) {
+  async function removeRows({ label, store, keys, force, origin = null, preserve = null }) {
     const removed = [];
     if (force || typeof store.deleteMany !== 'function') {
       for (const key of keys) {
         // eslint-disable-next-line no-await-in-loop
-        if (await removeRow({ label, store, key, force, origin })) removed.push(key);
+        if (await removeRow({ label, store, key, force, origin, preserve })) removed.push(key);
       }
     } else {
       for (let start = 0; start < keys.length; start += PAGE_ROWS) {
         // eslint-disable-next-line no-await-in-loop
-        removed.push(...await store.deleteMany(keys.slice(start, start + PAGE_ROWS), withStoreMutationOrigin({ keep: (row) => !!row._dirty, silent: true }, origin)));
+        removed.push(...await store.deleteMany(keys.slice(start, start + PAGE_ROWS),
+          withStoreMutationOrigin({ keep: (row) => !!row._dirty || preserve?.(row) === true, silent: true }, origin)));
       }
     }
     if (removed.length) await store.revalidateSubscribers?.(removed);
@@ -913,8 +960,18 @@ export function createDataService({
     const distinct = new Set(rows.filter((row) => row && typeof row === 'object').map((row) => String(row[keyPath])));
     let everyRow = false;
     if ((complete === true || (replace && !scoped)) && kept.size === distinct.size && !unsaved.size) {
-      const present = new Set((await rawRows(store)).map((row) => String(row[keyPath])));
-      everyRow = [...kept].every((key) => present.has(key));
+      try {
+        const present = new Set((await rawRows(store)).map((row) => String(row[keyPath])));
+        everyRow = [...kept].every((key) => present.has(key));
+      } catch (error) {
+        if (error?.reason !== 'scan-required') throw error;
+        everyRow = true;
+        for (const keys of boundedBatches([...kept], { maxItems: PAGE_ROWS })) {
+          // eslint-disable-next-line no-await-in-loop
+          const present = await Promise.all(keys.map((key) => store.getRaw(key)));
+          if (!present.every(Boolean)) { everyRow = false; break; }
+        }
+      }
     }
     if (replace && scoped && complete !== true) {
       const state = stateFor(targetKey({ collection: name }));
@@ -1227,6 +1284,8 @@ export function createDataService({
     return {
       ...status, keys: Array.isArray(state.keys) ? state.keys.slice() : null,
       more: state.more ?? null, truncated: state.truncated === true,
+      ...(strictReceipt && status.state === 'fresh' && state.continuation !== undefined
+        ? { continuation: state.continuation } : {}),
       receipt: status.state === 'fresh' && state.syncedAt !== null && Number.isSafeInteger(state.flightSeq)
         ? state.flightSeq : null,
       ...(strictReceipt ? {
@@ -1280,6 +1339,7 @@ export function createDataService({
       if (group.collection !== name) return;
       if (!lost) {
         group.fetched.clear();
+        group.state.heldRevisions = null;
         voidGroup(group);
         return;
       }
@@ -1346,14 +1406,14 @@ export function createDataService({
     if (invalidated) emitStatus();
   });
 
-  function noteFetched(group, id, at, present = null) {
+  function noteFetched(group, id, at, present, rowKey) {
     group.fetched.delete(id);
-    group.fetched.set(id, { at, present });
+    group.fetched.set(id, { at, present, rowKey });
     while (group.fetched.size > METHOD_FRESH_KEPT) group.fetched.delete(group.fetched.keys().next().value);
   }
   // Removes only keys named gone, never one changed locally since or unsent.
   async function commitMethod({ name, label, store, decl }, spec, answer, {
-    touched, turn, startedAt, current, unanswered = null, strictReceipt = false,
+    touched, turn, startedAt, current, unanswered = null, strictReceipt = false, retainHeldRevisions = false,
   }) {
     const keyPath = decl?.keyPath || 'id';
     const rows = Array.isArray(answer) ? answer : answer?.rows;
@@ -1361,6 +1421,12 @@ export function createDataService({
     // An answer refused here would be refused again: never retried.
     const invalid = (why) => Object.assign(serviceError(`'${name}': a method answer ${why}`, 'DATA_INVALID'), { retryable: false });
     if (!Array.isArray(rows) || !Array.isArray(gone)) throw invalid('is rows, or { rows, gone }');
+    const more = !Array.isArray(answer) && answer?.more === true;
+    const continuation = answer?.continuation;
+    if (continuation !== undefined && (!strictReceipt || (more
+      ? typeof continuation !== 'string' || !continuation.length || continuation.length > 4096
+        || new TextEncoder().encode(continuation).length > 4096
+      : continuation !== null))) throw invalid('has an invalid continuation');
     if (rows.length > MAX_METHOD_ROWS) {
       throw Object.assign(serviceError(`'${name}': a method answered ${rows.length} rows; at most ${MAX_METHOD_ROWS}`, 'DATA_TOO_LARGE'), { retryable: false });
     }
@@ -1392,39 +1458,45 @@ export function createDataService({
     });
     if (refusals.length) reportRejected(store, refusals, onPersistError);
     if (strictReceipt && records.length !== mapped.length) throw incomplete();
+    const admitted = retainHeldRevisions ? new Set(records.map((row) => String(row[keyPath]))) : null;
     for (const chunk of ingestChunks(records)) {
       if (!current()) return null;
       // eslint-disable-next-line no-await-in-loop
       const applied = await turn.store.reconcile(chunk, { prune: false, keepDirty: true, syncedAt: null });
       if (strictReceipt && (applied?.upserted !== chunk.length || applied.skipped?.length || applied.unsaved?.length)) throw incomplete();
+      if (admitted) [...(applied?.skipped || []), ...(applied?.unsaved || [])].forEach((key) => admitted.delete(String(key)));
     }
     if (!current()) return null;
     const answered = new Set(keys);
-    const left = unanswered ? await unanswered(mapped, keyPath) : { keys: [], field: null, values: [] };
+    const left = unanswered ? await unanswered(mapped, keyPath, more) : { keys: [], field: null, values: [] };
     if (!current()) return null;
     if (left.field && left.field !== keyPath) noteGoneValues(name, left.field, left.values, startedAt);
     const unansweredKeys = [...new Set([...gone.map(String), ...left.keys])].filter((key) => !answered.has(key));
     if (strictReceipt && unansweredKeys.some((key) => touched.has(key))) throw incomplete();
     const goneKeys = unansweredKeys.filter((key) => !touched.has(key));
     if (strictReceipt && (await Promise.all(goneKeys.map((key) => store.getRaw(key)))).some((row) => row?._dirty)) throw incomplete();
-    recordEffect(name, { removedKeys: goneKeys, at: startedAt });
+    const explicit = left.matches ? new Set(gone.map(String)) : null;
+    recordEffect(name, { removedKeys: explicit ? goneKeys.filter((key) => explicit.has(key)) : goneKeys, at: startedAt });
     const goneRows = (await Promise.all(goneKeys.map((key) => store.getRaw(key)))).filter((row) => row && !row._dirty);
+    const preserve = left.matches ? (row) => !explicit.has(String(row[keyPath])) && !left.matches(row) : null;
     const removed = [];
     for (let start = 0; start < goneRows.length; start += PAGE_ROWS) {
       if (!current()) return null;
       // eslint-disable-next-line no-await-in-loop
       removed.push(...await removeRows({
-        label, store: turn.store, keys: goneRows.slice(start, start + PAGE_ROWS).map((row) => String(row[keyPath])), force: false,
+        label, store: turn.store, keys: goneRows.slice(start, start + PAGE_ROWS).map((row) => String(row[keyPath])), force: false, preserve,
       }));
     }
     const after = await Promise.all(keys.map((key) => store.getRaw(key)));
     if (strictReceipt && after.some((row) => !row || row._dirty || row._persistFailed)) throw incomplete();
     await adjustMeta(name, { added: keys.filter((key, at) => !before[at] && after[at]), removed });
-    return { keys, more: !Array.isArray(answer) && answer?.more === true, absent: unanswered ? left.values : null };
+    const revisions = admitted ? after.map((row, at) => (admitted.has(keys[at]) && !row?._dirty
+      && !row?._persistFailed && Number.isSafeInteger(row?._rev) ? row._rev : null)) : null;
+    return { keys, more, continuation, absent: unanswered ? left.values : null, revisions };
   }
   function refreshMethodAs(wanted, {
     mode = 'silent', priority = 'normal', maxAge = 0, reason = null, fromNow = false, sinceWrite = false, retry = false,
-    stillWanted = null,
+    stillWanted = null, statusOnly = false,
   } = {}, context) {
     live();
     const {
@@ -1452,7 +1524,7 @@ export function createDataService({
       return batchParam ? describeState(group.state)
         : describeMethod(group.state, method.strictReceipt === true);
     };
-    const settle = (promise) => (mode === 'visible' ? promise.then(outcome) : promise.then(outcome, outcome));
+    const settle = (promise) => (mode === 'visible' && !statusOnly ? promise.then(outcome) : promise.then(outcome, outcome));
     if (!available) {
       const refusal = Object.assign(serviceError(`'${wanted.collection}' cannot run '${wanted.method}' now`, 'DATA_UNSUPPORTED'), { retryable: false });
       group.state.state = 'error';
@@ -1522,9 +1594,18 @@ export function createDataService({
         const rows = await Promise.all(ids.map((id) => Promise.resolve().then(() => store.getRaw(String(id))).catch(() => null)));
         return new Set(ids.filter((id, at) => !rows[at]));
       }
+      const checked = await Promise.all(ids.map(async (id) => {
+        const key = group.fetched.get(id)?.rowKey;
+        if (key === undefined) return false;
+        const row = await Promise.resolve().then(() => store.getRaw(key)).catch(() => null);
+        return row?.[method.field] != null && String(row[method.field]) === String(id);
+      }));
+      const unresolved = ids.filter((_, index) => !checked[index]);
+      if (!unresolved.length) return new Set();
+      // Another row may still carry the value after a deletion or reassignment.
       const held = new Set((await Promise.resolve().then(() => rawRows(store)).catch(() => []) || []).map((row) => row?.[method.field])
         .filter((value) => value !== undefined && value !== null).map(String));
-      return new Set(ids.filter((id) => !held.has(String(id))));
+      return new Set(unresolved.filter((id) => !held.has(String(id))));
     }
 
     async function lookup() {
@@ -1537,8 +1618,11 @@ export function createDataService({
       const freshEntry = (entry) => !!entry && fresh(entry.at);
       const evicted = batchParam ? await evictedIds(params[batchParam]
         .filter((id) => { const entry = group.fetched.get(id); return freshEntry(entry) && entry.present === true; })) : new Set();
-      const unansweredBy = (ids) => (method.field && ids ? async (records, keyPath) => {
+      const unansweredBy = (ids, rowKeys) => (method.field && ids ? async (records, keyPath) => {
         const answeredValues = new Set(records.map((record) => String(record[method.field])));
+        if (method.field !== keyPath) {
+          for (const row of records) rowKeys.set(String(row[method.field]), String(row[keyPath]));
+        }
         const missing = ids.filter((id) => !answeredValues.has(id));
         if (!missing.length) return { keys: [], field: method.field, values: [] };
         if (method.field === keyPath) return { keys: missing, field: method.field, values: missing };
@@ -1548,21 +1632,48 @@ export function createDataService({
         return { keys, field: method.field, values: missing };
       } : null);
       // Past the store's whole-read bound, the rows this method last answered stand in for the collection.
+      const lastAnswered = async () => {
+        const held = Array.isArray(group.state.keys) ? group.state.keys : [];
+        const rows = await Promise.all(held.map((key) => Promise.resolve().then(() => store.getRaw(String(key))).catch(() => null)));
+        return rows.filter(Boolean);
+      };
       const prunable = async () => {
         try { return await rawRows(store); } catch (error) {
           if (error?.reason !== 'scan-required' || method.strictReceipt === true) throw error;
-          const held = Array.isArray(group.state.keys) ? group.state.keys : [];
-          const rows = await Promise.all(held.map((key) => Promise.resolve().then(() => store.getRaw(String(key))).catch(() => null)));
-          return rows.filter(Boolean);
+          return lastAnswered();
         }
       };
-      const unansweredOf = (asked) => (typeof method.prunesWhere === 'function' ? async (records, keyPath) => {
+      const unansweredOf = (asked, requested, revision) => (typeof method.prunesWhere === 'function' ? async (records, keyPath, more) => {
         const answeredKeys = new Set(records.map((record) => String(record[keyPath])));
-        const keys = (await prunable()).filter((row) => {
-          if (answeredKeys.has(String(row[keyPath]))) return false;
+        const matches = (row) => {
           try { return method.prunesWhere(row, asked) === true; } catch (_) { return false; }
-        }).map((row) => String(row[keyPath]));
-        return { keys, field: null, values: [] };
+        };
+        if (more && method.pruneQuery) return { keys: [], field: null, values: [] };
+        if (!requested) {
+          const keys = (await prunable()).filter((row) => !answeredKeys.has(String(row[keyPath])) && matches(row))
+            .map((row) => String(row[keyPath]));
+          return { keys, field: null, values: [] };
+        }
+        const covered = (row) => matches(row) && (
+          revision === null || (Number.isSafeInteger(row._rev) && row._rev <= revision)
+        );
+        const { index, range } = wholeRange(requested, 'method prune');
+        const keys = [];
+        const unansweredKeys = (rows) => rows.filter((row) => !answeredKeys.has(String(row[keyPath])) && !row._dirty && covered(row))
+          .map((row) => String(row[keyPath]));
+        let cursor = null;
+        try {
+          do {
+            // eslint-disable-next-line no-await-in-loop
+            const page = await store.query(index, range, { limit: PAGE_ROWS, cursor, raw: true });
+            keys.push(...unansweredKeys(page.rows));
+            cursor = page.nextCursor;
+          } while (cursor !== null);
+        } catch (error) {
+          if (error?.reason !== 'index-building' || method.strictReceipt === true) throw error;
+          return { keys: unansweredKeys(await lastAnswered()), field: null, values: [], matches: covered };
+        }
+        return { keys, field: null, values: [], matches: covered };
       } : null);
       const run = async (asked, ids, isCurrent, afterDeadline = () => false, storing = null) => {
         const current = () => !disposed && isCurrent();
@@ -1584,9 +1695,17 @@ export function createDataService({
         }
         try {
           let stored = null;
+          const rowKeys = new Map();
           let truncated = false;
-          await guardedRead(name, () => {
+          let revision = null;
+          const query = method.pruneQuery?.(asked);
+          const requested = query && store.hasIndex?.(query.index) ? query : null;
+          await guardedRead(name, async () => {
             if (!batchParam && !current()) return undefined;
+            if (requested && typeof store.readRevision === 'function') {
+              revision = await store.readRevision();
+              if (!current()) return undefined;
+            }
             return method.fetch(asked, context);
           }, async (answer, touched, startedAt, turn) => {
             if (answer && !Array.isArray(answer) && answer.complete === false) {
@@ -1596,9 +1715,15 @@ export function createDataService({
             stored = await commitMethod({
               name, label, store, decl,
             }, spec, answer, {
-              touched, turn, startedAt, current, unanswered: unansweredBy(ids) || unansweredOf(asked), strictReceipt: method.strictReceipt === true,
+              touched, turn, startedAt, current, unanswered: unansweredBy(ids, rowKeys) || unansweredOf(asked, requested, revision),
+              strictReceipt: method.strictReceipt === true, retainHeldRevisions: method.retainHeldRevisions === true,
             });
             if (stored && method.strictReceipt === true) stored.receiptRevision = generationOf(name);
+            if (stored && method.retainHeldKeys && (stored.continuation !== undefined || !stored.more) && current()) {
+              try {
+                await retainedMethodKeys?.put(name, groupKey, stored.keys, ...(stored.revisions ? [stored.revisions] : []));
+              } catch (_) { /* the held-key cache is optional */ }
+            }
           }, { isCurrent: current, storing });
           if (!batchParam && !current()) {
             if (afterDeadline()) return;
@@ -1613,8 +1738,12 @@ export function createDataService({
           }
           if (!batchParam) {
             group.state.keys = stored.keys;
+            if (stored.continuation !== undefined || !stored.more) group.state.heldRevisions = stored.revisions;
             group.state.more = stored.more;
-            if (method.strictReceipt === true) group.state.receiptRevision = stored.receiptRevision;
+            if (method.strictReceipt === true) {
+              group.state.receiptRevision = stored.receiptRevision;
+              group.state.continuation = stored.continuation;
+            }
           }
           group.state.state = 'fresh';
           group.state.error = null;
@@ -1628,13 +1757,26 @@ export function createDataService({
           if (groupVoid(group) !== voidAtStart) return;
           if (ids) {
             const absent = Array.isArray(stored.absent) ? new Set(stored.absent.map(String)) : null;
-            ids.forEach((id) => noteFetched(group, id, began, absent ? !absent.has(String(id)) : null));
+            ids.forEach((id) => noteFetched(group, id, began, absent ? !absent.has(String(id)) : null, rowKeys.get(id)));
           }
           group.state.syncedAt = now();
           if (!batchParam) emitStatus();
         } catch (error) {
+          const refusedHeld = method.retainHeldKeys && current()
+            && (refusedAccess(error) || [401, 404].includes(Number(error?.status)));
+          if (refusedHeld) {
+            group.state.keys = [];
+            group.state.heldRevisions = method.retainHeldRevisions ? [] : null;
+          }
           const reported = failed(error, batchParam ? null : current);
           if (!batchParam && reported === error) holdRefusal(groupKey, error);
+          if (refusedHeld) {
+            try {
+              await inTurn(name, async () => {
+                if (current()) await retainedMethodKeys?.put(name, groupKey, [], ...(method.retainHeldRevisions ? [[]] : []));
+              });
+            } catch (_) { /* The access refusal remains authoritative when storage is unavailable. */ }
+          }
           throw reported;
         }
       };
@@ -1804,18 +1946,19 @@ export function createDataService({
 
   function refreshAs(target, {
     mode = 'silent', priority = 'normal', maxAge = 0, reason = null, full = false, fromNow = false, sinceWrite = false, nextAttempt = false,
-    storedChecked = false, retry = false, stillWanted = null,
+    storedChecked = false, retry = false, stillWanted = null, statusOnly = false,
   } = {}, context) {
     live();
     const wanted = targetOf(target);
     if (stillWanted !== null && typeof stillWanted !== 'function') return Promise.reject(serviceError('stillWanted must be a function', 'DATA_INVALID'));
     if (typeof nextAttempt !== 'boolean') return Promise.reject(serviceError('nextAttempt must be true or false', 'DATA_INVALID'));
+    if (typeof statusOnly !== 'boolean') return Promise.reject(serviceError('statusOnly must be true or false', 'DATA_INVALID'));
     if (nextAttempt && (wanted.method !== undefined || wanted.query !== undefined || wanted.window !== undefined)) {
       return Promise.reject(serviceError('nextAttempt needs a collection or exact key read', 'DATA_UNSUPPORTED'));
     }
     if (wanted.method !== undefined) {
       return refreshMethodAs(wanted, {
-        mode, priority, maxAge, reason, fromNow, sinceWrite, retry, stillWanted,
+        mode, priority, maxAge, reason, fromNow, sinceWrite, retry, stillWanted, statusOnly,
       }, context);
     }
     const { name, label, store, decl } = local(wanted.collection);
@@ -1825,7 +1968,7 @@ export function createDataService({
     const key = targetKey({ ...wanted, collection: name });
     const { state, release } = targetStates.acquire(key);
     const settle = (promise) => {
-      const answer = mode === 'visible' ? promise : promise.then(() => service.status(target), () => service.status(target));
+      const answer = mode === 'visible' && !statusOnly ? promise : promise.then(() => service.status(target), () => service.status(target));
       return release ? answer.finally(release) : answer;
     };
     try {
@@ -1852,7 +1995,7 @@ export function createDataService({
         }
         const check = state.storedCheck;
         const asked = {
-          mode, priority, maxAge, reason, full, fromNow, sinceWrite, nextAttempt, storedChecked: true, stillWanted,
+          mode, priority, maxAge, reason, full, fromNow, sinceWrite, nextAttempt, storedChecked: true, stillWanted, statusOnly,
         };
         return settle(check.done.then(() => {
           if (check.loss === lossOf(name) && check.form === formOf(jobContextNow()) && check.at !== null && now() - check.at < age && state.syncedAt === null && !state.flight && state.state !== 'error') {
@@ -1897,7 +2040,7 @@ export function createDataService({
       if (state.flight) {
         const { attempts } = state;
         const after = () => refreshAs(target, {
-          mode: 'visible', priority, maxAge: 0, reason, full, stillWanted,
+          mode: 'visible', priority, maxAge: 0, reason, full, stillWanted, statusOnly,
         }, context);
         return settle(attempts.answer(state.flight, { nextAttempt }).then(after, (error) => (nextAttempt || attempts.failing() ? Promise.reject(error) : after())));
       }
@@ -2065,7 +2208,11 @@ export function createDataService({
       live();
       const { name, store } = local(collection);
       const project = storageMetadata ? copyRow : clean;
-      const one = async (item) => (raw ? copyRow(await store.getRaw(String(item))) : project(await store.get(String(item))));
+      const one = async (item) => {
+        const row = await (raw ? store.getRaw(String(item)) : store.get(String(item)));
+        if (isOwnCopy(row)) return raw || storageMetadata ? asIs(row) : bare(row);
+        return raw ? copyRow(row) : project(row);
+      };
       if (Array.isArray(key)) return Promise.all(key.map(one));
       if (key !== undefined && key !== null) return one(key);
       const { rows, own } = await readWhole(name, store, raw);
@@ -2502,10 +2649,14 @@ export function createDataService({
           entries = (await Promise.all(keys.map((key) => store.getRaw(String(key))))).filter(Boolean)
             .map((row) => ({ key: String(row[keyPath]), dirty: !!row._dirty }));
         } else if (range) entries = await rangeKeys(store, keyPath, range);
-        else entries = (await rawRows(store)).map((row) => ({ key: String(row[keyPath]), dirty: !!row._dirty }));
+        else entries = await wholePurgeKeys(turn.raw, keyPath);
         const removed = await removeRows({
           label, store: turn.store, keys: entries.filter(({ dirty }) => force || !dirty).map(({ key }) => key), force, origin,
         });
+        const spec = sources.get(name) || decl?.source;
+        if (Object.values(spec?.methods || {}).some((method) => method.retainHeldKeys)) {
+          try { await retainedMethodKeys?.clear(name); } catch (_) { /* rows are removed independently of the held-key cache */ }
+        }
         await adjustMeta(name, whole ? null : { added: [], removed });
         forgetMethods(name);
         return { removed };
@@ -2528,6 +2679,39 @@ export function createDataService({
         forgetMethods(name);
         return { removed };
       });
+    },
+    async heldMethodKeys(target, { withRevisions = false } = {}) {
+      live();
+      const wanted = targetOf(target);
+      const { name, decl } = local(wanted.collection);
+      const source = sources.get(name) || decl?.source;
+      const method = source?.methods && Object.hasOwn(source.methods, wanted.method) ? source.methods[wanted.method] : null;
+      if (!method?.retainHeldKeys || wanted.key !== undefined || wanted.query !== undefined || wanted.window !== undefined) return null;
+      const form = formOf(jobContextNow());
+      const before = voidOf(name);
+      const params = methodParams(name, wanted.method, method, wanted.params);
+      const groupKey = JSON.stringify([form, name, wanted.method, params]);
+      if (withRevisions && !method.retainHeldRevisions) return null;
+      const memoryReceipt = () => {
+        const group = methodGroups.get(groupKey);
+        return Array.isArray(group?.state.heldRevisions) ? { keys: group.state.keys, revisions: group.state.heldRevisions } : null;
+      };
+      const validKeys = (keys) => Array.isArray(keys) && keys.length <= MAX_METHOD_ROWS && keys.every((key) => methodId(key) === key);
+      const validReceipt = (receipt) => validKeys(receipt?.keys) && Array.isArray(receipt.revisions)
+        && receipt.revisions.length === receipt.keys.length
+        && receipt.revisions.every((rev) => rev === null || (Number.isSafeInteger(rev) && rev > 0));
+      let keys;
+      try {
+        keys = withRevisions ? memoryReceipt() ?? await retainedMethodKeys?.get(groupKey, { withRevisions })
+          : await retainedMethodKeys?.get(groupKey);
+      } catch (_) { return null; }
+      live();
+      if (voidOf(name) !== before || formOf(jobContextNow()) !== form || (sources.get(name) || decl?.source) !== source) return null;
+      if (withRevisions) {
+        const receipt = memoryReceipt() ?? keys;
+        return validReceipt(receipt) ? { keys: receipt.keys.slice(), revisions: receipt.revisions.slice() } : null;
+      }
+      return validKeys(keys) ? keys : null;
     },
     status(target, { receipt = false } = {}) {
       const wanted = targetOf(target);

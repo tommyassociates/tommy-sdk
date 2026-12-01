@@ -881,7 +881,11 @@ export function createBroker({
     });
     let handled;
     try {
-      handled = Promise.resolve(handler(envelope.args, { tenantId, signal: deadline.signal }));
+      handled = Promise.resolve(handler(envelope.args, {
+        tenantId, signal: deadline.signal,
+        // Work that survives the reply can check caller ownership without keeping a listener attached.
+        ...(callerSignal ? { stillWanted: () => !callerSignal.aborted } : {}),
+      }));
     } catch (cause) {
       handled = Promise.reject(cause);
     }
@@ -999,6 +1003,12 @@ export function createBroker({
     if (found && !held) conditionAnswers.remove(key.id);
     if (!held) {
       const value = await runQuery(envelope, prepared).catch((error) => { throw asRefusal(error); });
+      // A cold answer the condition could not read follows the same retry schedule a held one does.
+      // Nothing is held, so only the owner must stay the same: the viewer's grants settling on a cold start does not stop it.
+      if (key && isKnownUnknown(value)) {
+        const sameOwner = { ...key, current: () => !retired && recordOwner(prepared.tenantId) === key.owner };
+        revalidateHeld(envelope, prepared, sameOwner, { at: null, stale: true }, { notRead: true });
+      }
       return { answer: value, state: 'fresh', asOf: now(), aged: false };
     }
     const refreshAfterMs = conditionDef.freshness?.refreshAfterMs;
@@ -1009,7 +1019,7 @@ export function createBroker({
     };
   }
 
-  function revalidateHeld(envelope, prepared, key, held) {
+  function revalidateHeld(envelope, prepared, key, held, { notRead = false } = {}) {
     const { conditionDef } = prepared;
     const { onRead } = envelope;
     const steps = retryStepsOf(conditionDef);
@@ -1103,7 +1113,10 @@ export function createBroker({
       }
       deliver({ state: 'stale', ...base(), retrying: false, nextAttemptAt: null, error }, true);
     };
-    attempt(0).catch(() => { end(); });
+    if (!notRead) { attempt(0).catch(() => { end(); }); return; }
+    const error = readErrorOf(Object.assign(new Error(`condition '${envelope.condition}' answered unresolved`), { code: 'DATA_NOT_READ' }));
+    deliver({ state: 'stale', ...base(), retrying: true, nextAttemptAt: now() + steps[0], error });
+    setTimer(() => { attempt(1).catch(() => { end(); }); }, steps[0]);
   }
 
   function asRefusal(error) {

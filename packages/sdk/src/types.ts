@@ -325,6 +325,11 @@ export interface DataStore<Rec = unknown> {
 
 export interface HostCollection<Rec = unknown> {
   read(key?: string | readonly string[] | null): Promise<readonly Rec[] | Rec | readonly (Rec | null)[] | null>;
+  /** Local shift projection. Null means the requested indexed coverage is unavailable. */
+  readHeldShiftWindow?(window: {
+    startAt: Iso8601; endAt: Iso8601; allowTruncated?: boolean;
+    teamMemberId?: string | number; clientId?: string | number;
+  }): Promise<readonly Rec[] | null>;
   getMany(keys: readonly string[]): Promise<readonly (Rec | null)[]>;
   query(spec?: { index?: string; equals?: readonly string[]; anyOf?: readonly string[]; limit?: number; cursor?: string | null }):
     Promise<{ rows: readonly Rec[]; nextCursor: string | null; complete: boolean }>;
@@ -335,7 +340,16 @@ export interface HostCollection<Rec = unknown> {
     onRead?: (notice: ReadNotice) => void;
     onError?: (error: unknown) => void;
   }): () => void;
-  subscribe(callback: (rows: readonly Rec[]) => void, options?: { onError?: (error: unknown) => void }): () => void;
+  subscribe(callback: (rows: readonly Rec[]) => void, options?: {
+    /** Follow changes with an empty payload and without refreshing or reading the collection. */
+    notifyOnly?: boolean;
+    onError?: (error: unknown) => void;
+  }): () => void;
+  /** Follow locally held workforce shifts in one date interval. */
+  subscribe(callback: (rows: readonly Rec[]) => void, options: {
+    shiftWindow: { startAt: Iso8601; endAt: Iso8601 };
+    onError?: (error: unknown) => void;
+  }): () => void;
   status(): DataStatus & { complete: boolean };
   refresh(options?: {
     method?: string;

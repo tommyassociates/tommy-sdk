@@ -5,6 +5,7 @@ import { unchangedServerRow, heldProvenance, holdRowFields } from './unchanged-r
 export const WHOLE_READ_ROWS = 20000;
 // Large rows are never all held in memory at once.
 export const WHOLE_READ_BYTES = 32 * 1024 * 1024;
+const WHOLE_READ_LIMITS = Object.freeze({ rows: WHOLE_READ_ROWS, bytes: WHOLE_READ_BYTES });
 const COMPLETE_ROWS = 1000;
 export class StorageReadError extends Error {
   constructor(reason) { super(`Storage read failed (${reason})`); this.name = 'StorageReadError'; this.reason = reason; }
@@ -29,8 +30,11 @@ export const copyStorageRow = (row) => {
 };
 const copy = copyStorageRow;
 const ownCopies = new WeakSet();
-export const isOwnCopy = (rows) => ownCopies.has(rows);
-const owned = (rows) => { ownCopies.add(rows); return rows; };
+export const isOwnCopy = (value) => ownCopies.has(value);
+const owned = (value) => {
+  if (value && typeof value === 'object') ownCopies.add(value);
+  return value;
+};
 export function assertCompleteSet(rows, { maxRows = 1000, maxBytes = 8 * 1024 * 1024 } = {}) {
   if (!Array.isArray(rows) || rows.length > maxRows) throw new StorageReadError('scan-required');
   let bytes = 2;
@@ -79,6 +83,8 @@ export function createTransactionalDataStore({ name, keyPath, backend, validate,
     throw new PersistError(name, { retained: false, ...result });
   }
   let held = null;
+  // Visible and aged reads can prove the bound from different sets of rows.
+  const wholeReadRefusals = { visible: null, aged: null };
   const ageLimit = () => (backend.policy !== 'authored' && Number.isFinite(backend.limits?.maxAgeMs) ? backend.limits.maxAgeMs : null);
   const looksAged = (entry, limit) => limit !== null && !entry.dirty && entry.updatedAt + limit <= now();
   function track(snapshot, changes, result) {
@@ -160,12 +166,20 @@ export function createTransactionalDataStore({ name, keyPath, backend, validate,
     for (let attempt = 1; ; attempt += 1) {
       try {
         // eslint-disable-next-line no-await-in-loop
-        return await backend.getAll({ aged });
+        return await backend.getAll({ aged, ...(backend.wholeReadBounds === true ? { wholeReadLimits: WHOLE_READ_LIMITS } : {}) });
       } catch (error) {
         if (error?.reason !== 'conflict' || attempt === 3) throw error;
         live();
       }
     }
+  }
+  function keepWholeReadProof(mode, proof) {
+    if (proof?.wholeReadRefusal !== true || !Number.isSafeInteger(proof.epoch) || !Number.isSafeInteger(proof.storeRevision)) return false;
+    if (proof.expiresAt !== null && !Number.isSafeInteger(proof.expiresAt)) return false;
+    const until = proof.expiresAt === null ? Infinity : proof.expiresAt;
+    if (!(until > now())) return false;
+    wholeReadRefusals[mode] = { epoch: proof.epoch, revision: proof.storeRevision, until };
+    return true;
   }
   // A read that may predate a write is never handed to a later caller; shared only briefly so a stall never holds.
   const WHOLE_SHARE_MS = 30000;
@@ -193,9 +207,18 @@ export function createTransactionalDataStore({ name, keyPath, backend, validate,
     return new Promise((resolve, reject) => { flight.waiters.push({ resolve, reject }); });
   }
   async function readWholeRows({ aged = false } = {}) {
-    if (held && typeof backend.page === 'function') {
+    const refusalMode = aged ? 'aged' : 'visible';
+    const refusal = wholeReadRefusals[refusalMode];
+    if (refusal && refusal.until <= now()) wholeReadRefusals[refusalMode] = null;
+    if ((held || wholeReadRefusals[refusalMode]) && typeof backend.page === 'function') {
       const head = await backend.page({ afterKey: null, limit: 1, aged: true, metadataOnly: true });
       live();
+      if (refusal && wholeReadRefusals[refusalMode] === refusal) {
+        if (head.epoch === refusal.epoch && head.storeRevision === refusal.revision && now() < refusal.until) {
+          throw new StorageReadError('scan-required');
+        }
+        wholeReadRefusals[refusalMode] = null;
+      }
       if (held && head.epoch === held.epoch && head.storeRevision === held.revision) {
         const rows = heldRows(aged);
         if (rows) return rows;
@@ -204,26 +227,51 @@ export function createTransactionalDataStore({ name, keyPath, backend, validate,
     if (!paged || typeof backend.page !== 'function') {
       try { return await completeRows(aged); } catch (error) {
         if (error?.reason !== 'scan-required' || typeof backend.page !== 'function') throw error;
+        live();
+        if (backend.wholeReadBounds === true && keepWholeReadProof(refusalMode, error.bound)) {
+          paged = true;
+          throw new StorageReadError('scan-required');
+        }
       }
     }
     paged = true;
+    const includeExpiry = backend.readExpiry === true;
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const rows = [];
       let size = 0;
       let afterKey = null;
       let fence = null;
       let moved = false;
+      let until = Infinity;
+      let expiryKnown = true;
       const entries = [];
       do {
+        const request = { afterKey, limit: 100, aged, ...(includeExpiry ? { includeExpiry: true } : {}) };
+        const proofRequested = afterKey === null && backend.wholeReadBounds === true;
         // eslint-disable-next-line no-await-in-loop
-        const page = await backend.page({ afterKey, limit: 100, aged });
+        let page = await backend.page({ ...request, ...(proofRequested ? { wholeReadLimits: WHOLE_READ_LIMITS } : {}) });
         live();
+        if (page.wholeReadRefusal === true) {
+          if (proofRequested && keepWholeReadProof(refusalMode, page)) throw new StorageReadError('scan-required');
+          // An expiry may pass between the native check and delivery.
+          // eslint-disable-next-line no-await-in-loop
+          page = await backend.page(request);
+          live();
+          if (page.wholeReadRefusal === true) throw new StorageReadError('read-failed');
+        }
         if (fence && (page.epoch !== fence.epoch || page.storeRevision !== fence.revision)) { moved = true; break; }
         fence = { epoch: page.epoch, revision: page.storeRevision };
+        if (Number.isFinite(page.expiresAt)) until = Math.min(until, page.expiresAt);
+        else if (page.expiresAt !== null) expiryKnown = false;
         rows.push(...page.rows.map((row) => row.value));
         if (aged) entries.push(...page.rows);
         size += page.rows.reduce((total, row) => total + (Number.isSafeInteger(row.bytes) ? row.bytes : jsonBytes(row.value)), 0);
-        if (rows.length > WHOLE_READ_ROWS || size > WHOLE_READ_BYTES) throw new StorageReadError('scan-required');
+        if (rows.length > WHOLE_READ_ROWS || size > WHOLE_READ_BYTES) {
+          if (includeExpiry && expiryKnown && Number.isSafeInteger(fence.epoch) && Number.isSafeInteger(fence.revision)) {
+            wholeReadRefusals[refusalMode] = { ...fence, until };
+          }
+          throw new StorageReadError('scan-required');
+        }
         afterKey = page.nextKey;
       } while (afterKey !== null);
       if (!moved) {
@@ -330,8 +378,16 @@ export function createTransactionalDataStore({ name, keyPath, backend, validate,
       return null;
     },
     keyOrdered: true,
-    async get(key) { live(); const row = await backend.get(keyString(key)); live(); return paintable(row) ? copy(row) : undefined; },
-    async getRaw(key) { live(); const row = await backend.get(keyString(key), { aged: true }); live(); return copy(row); },
+    hasIndex: (index) => typeof backend.query === 'function' && Array.isArray(backend.indexes) && backend.indexes.includes(index),
+    async readRevision() {
+      live();
+      const { storeRevision } = await backend.snapshot([], { aged: true });
+      live();
+      if (!Number.isSafeInteger(storeRevision)) throw new StorageReadError('read-failed');
+      return storeRevision;
+    },
+    async get(key) { live(); const row = await backend.get(keyString(key)); live(); return paintable(row) ? owned(copy(row)) : undefined; },
+    async getRaw(key) { live(); const row = await backend.get(keyString(key), { aged: true }); live(); return owned(copy(row)); },
     async getAll() { live(); const rows = await wholeRows(); live(); return owned(freshRows.has(rows) ? rows.filter(paintable) : rows.filter(paintable).map(copy)); },
     async getAllRaw() { live(); const rows = await wholeRows({ aged: true }); live(); return owned(freshRows.has(rows) ? rows : rows.map(copy)); },
     async readWhere(predicate = () => true) { return (await api.getAll()).filter(predicate).map(strip); },
@@ -571,15 +627,18 @@ export function createTransactionalDataStore({ name, keyPath, backend, validate,
         return { upserted, pruned, ...(prunedKeys.length ? { prunedKeys } : {}), ...counts };
       });
     },
-    async query(index, range = {}, { limit = 50, cursor = null, raw = false } = {}) {
+    async query(index, range = {}, { limit = 50, cursor = null, raw = false, consistent = false } = {}) {
       live();
       const visible = (row) => raw || paintable(row);
       const physical = typeof backend.query === 'function' && (!Array.isArray(backend.indexes) || backend.indexes.includes(index));
       if (physical) {
         const result = await backend.query({ index, ...range, limit, afterKey: cursor, ...(raw ? { aged: true } : {}) });
         live();
-        return { rows: result.rows.map((row) => row.value).filter(visible).map(copy), nextCursor: result.nextKey, complete: result.nextKey === null };
+        const { epoch, storeRevision } = result;
+        return { rows: result.rows.map((row) => row.value).filter(visible).map(copy), nextCursor: result.nextKey, complete: result.nextKey === null,
+          ...(consistent ? { snapshot: { epoch, storeRevision } } : {}) };
       }
+      if (consistent) throw new StorageReadError('unavailable');
       const declared = indexes?.[index];
       if (!declared || typeof queryRows !== 'function') throw new StorageReadError(typeof backend.query === 'function' ? 'unserializable' : 'unavailable');
       const fields = Array.isArray(declared) ? declared : [declared];

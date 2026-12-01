@@ -7,10 +7,10 @@ import {
 } from '../src/index.js';
 
 const MINUTE = 60000;
-function service({ at = () => 1_000_000, online = () => true, principal = { id: 'p1' } } = {}) {
+function service({ at = () => 1_000_000, online = () => true, principal = { id: 'p1' }, retainedMethodKeys } = {}) {
   const store = createDataStore({ name: 'members', backend: createMemoryStoreBackend() });
   const data = createDataService({
-    resolve: (name) => (name === 'members' ? { store, decl: { keyPath: 'id' } } : null), now: at, isOnline: online, principal,
+    resolve: (name) => (name === 'members' ? { store, decl: { keyPath: 'id' } } : null), now: at, isOnline: online, principal, retainedMethodKeys,
   });
   return { data, store };
 }
@@ -32,6 +32,164 @@ const methods = (api, extra = {}) => ({
 });
 
 describe('refresh methods', () => {
+  it('validates a fresh secondary ID using its held row and checks other mappings after reassignment', async () => {
+    const { data, store } = service();
+    const api = server([member(1)]);
+    const target = { collection: 'members', method: 'byUserIds', params: { user_ids: ['101'] } };
+    const ask = () => data.refresh(target, { mode: 'visible' });
+    data.source('members', { fetch: api.whole, methods: methods(api, { field: 'user_id' }) });
+    try {
+      await ask();
+      const scan = vi.spyOn(store, 'getAllRaw');
+      await ask();
+      expect(scan).not.toHaveBeenCalled();
+      expect(api.byUserIds).toHaveBeenCalledTimes(1);
+      await store.put(member(1, { user_id: '102' }));
+      await store.put(member(2, { user_id: '101' }));
+      await ask();
+      expect(api.byUserIds).toHaveBeenCalledTimes(1);
+      await store.delete('2');
+      await ask();
+      expect(api.byUserIds).toHaveBeenCalledTimes(2);
+    } finally { data.dispose(); }
+  });
+
+  it('keeps only complete exact held keys across service recreation and clears them on purge', async () => {
+    const persisted = new Map();
+    const retainedMethodKeys = {
+      async put(collection, key, keys) { persisted.set(key, { collection, keys }); },
+      async get(key) { return persisted.get(key)?.keys; },
+      async clear(collection) {
+        for (const [key, row] of persisted) {
+          if (row.collection === collection) persisted.delete(key);
+        }
+      },
+    };
+    let principal = { accountType: 'Team', accountId: '10' };
+    const options = { retainedMethodKeys, principal: () => principal };
+    const source = {
+      fetch: async () => [],
+      methods: {
+        byLocation: {
+          params: { location_id: { type: 'id' } }, retainHeldKeys: true,
+          fetch: async ({ location_id: id }) => (id === '1' ? [member(1)] : { rows: [member(2)], more: true }),
+        },
+      },
+    };
+    const target = (id) => ({ collection: 'members', method: 'byLocation', params: { location_id: id } });
+    const original = service(options).data;
+    original.source('members', source);
+    await original.refresh(target(1), { mode: 'visible' });
+    await original.refresh(target(2), { mode: 'visible' });
+    original.dispose();
+
+    const reopened = service(options).data;
+    reopened.source('members', source);
+    await expect(reopened.heldMethodKeys(target('1'))).resolves.toEqual(['1']);
+    await expect(reopened.heldMethodKeys(target('2'))).resolves.toBeNull();
+    await expect(reopened.heldMethodKeys(target('3'))).resolves.toBeNull();
+    expect(reopened.status(target('1'))).toMatchObject({ state: 'stale', keys: null });
+    principal = { accountType: 'TeamMember', accountId: '10' };
+    await expect(reopened.heldMethodKeys(target('1'))).resolves.toBeNull();
+    principal = { accountType: 'Team', accountId: '10' };
+    await reopened.purge('members');
+    await expect(reopened.heldMethodKeys(target('1'))).resolves.toBeNull();
+    reopened.dispose();
+  });
+
+  it('retires only the refused held-method receipt across service recreation', async () => {
+    const persisted = new Map();
+    const retainedMethodKeys = {
+      async put(_collection, key, keys) { persisted.set(key, keys); },
+      async get(key) { return persisted.get(key); },
+    };
+    const options = { retainedMethodKeys };
+    const fetch = vi.fn(async ({ location_id: id }) => [member(Number(id))]);
+    const source = {
+      fetch: async () => [],
+      methods: { byLocation: { params: { location_id: { type: 'id' } }, retainHeldKeys: true, fetch } }
+    };
+    const target = (id) => ({ collection: 'members', method: 'byLocation', params: { location_id: id } });
+    const original = service(options).data;
+    const reopened = service(options).data;
+    try {
+      original.source('members', source);
+      await original.refresh(target('1'), { mode: 'visible' });
+      await original.refresh(target('2'), { mode: 'visible' });
+      fetch.mockRejectedValue(Object.assign(new Error('Denied'), { status: 403, retryable: false }));
+      await expect(original.refresh(target('1'), { mode: 'visible', fromNow: true })).rejects.toMatchObject({ status: 403 });
+      original.dispose();
+      reopened.source('members', source);
+      await expect(reopened.heldMethodKeys(target('2'))).resolves.toEqual(['2']);
+      await expect(reopened.heldMethodKeys(target('1'))).resolves.toEqual([]);
+    } finally {
+      original.dispose();
+      reopened.dispose();
+    }
+  });
+
+  it('keeps original row revisions in the held receipt across writes and service recreation', async () => {
+    const persisted = new Map();
+    const retainedMethodKeys = {
+      async put(_collection, key, keys, revisions) { persisted.set(key, { keys, revisions }); },
+      async get(key, { withRevisions = false } = {}) {
+        const receipt = persisted.get(key);
+        return withRevisions ? receipt : receipt?.keys;
+      },
+    };
+    const options = { retainedMethodKeys };
+    const fetch = async () => [member(1), member(2)];
+    const source = {
+      fetch,
+      methods: { byLocation: { params: {}, retainHeldKeys: true, retainHeldRevisions: true, fetch } },
+    };
+    const target = { collection: 'members', method: 'byLocation', params: {} };
+    const { data, store } = service(options);
+    const reopened = service(options).data;
+    try {
+      data.source('members', source);
+      await store.put(member(2, { name: 'Unsynced local edit' }));
+      await data.refresh(target, { mode: 'visible' });
+      const original = await store.getRaw('1');
+      const witness = { keys: ['1', '2'], revisions: [original._rev, null] };
+      await expect(data.heldMethodKeys(target, { withRevisions: true })).resolves.toEqual(witness);
+      await store.put(member(1, { name: 'Changed after the confirmed answer' }));
+      expect((await store.getRaw('1'))._rev).not.toBe(original._rev);
+      data.dispose();
+      reopened.source('members', source);
+      await expect(reopened.heldMethodKeys(target, { withRevisions: true })).resolves.toEqual(witness);
+      await expect(reopened.heldMethodKeys(target)).resolves.toEqual(['1', '2']);
+    } finally {
+      data.dispose();
+      reopened.dispose();
+    }
+  });
+
+  it('preserves opaque method parameters exactly within the declared UTF-8 byte limit', async () => {
+    const { data } = service();
+    const fetch = vi.fn(async () => []);
+    const source = max => ({
+      fetch, methods: { cursorPage: { params: { cursor: { type: 'opaque', max } }, fetch } },
+    });
+    const page = cursor => data.refresh({ collection: 'members', method: 'cursorPage', params: { cursor } });
+    try {
+      for (const max of [undefined, 0, 8193]) {
+        expect(() => data.source('members', source(max))).toThrow(expect.objectContaining({ code: 'DATA_INVALID' }));
+      }
+      data.source('members', source(5));
+      for (const value of ['', ' Å  ']) {
+        await page(value);
+        expect(fetch.mock.lastCall[0].cursor).toBe(value);
+      }
+      for (const value of [42, 'ÅÅÅ']) {
+        await expect(page(value)).rejects.toMatchObject({ code: 'DATA_INVALID' });
+      }
+      expect(fetch).toHaveBeenCalledTimes(2);
+    } finally {
+      data.dispose();
+    }
+  });
+
   it('refuses an unknown method, unknown params and params of the wrong shape, without fetching', async () => {
     const { data } = service();
     const api = server([member(1)]);
