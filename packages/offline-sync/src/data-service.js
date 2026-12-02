@@ -214,14 +214,15 @@ const clean = (row) => (row && typeof row === 'object'
 const copyRow = (row) => (row && typeof row === 'object' ? JSON.parse(JSON.stringify(row)) : row ?? null);
 const asIs = (row) => row ?? null;
 function checkRead(read) {
-  const known = ['cursor', 'removedField', 'fullEveryMs', 'forbidden'];
+  const known = ['cursor', 'removedField', 'fullEveryMs', 'forbidden', 'continueAfterVisibleDeadline'];
   const fields = read && typeof read === 'object' && !Array.isArray(read) ? Object.keys(read) : null;
   const invalid = !fields || fields.some((field) => !known.includes(field))
     || (read.cursor !== undefined && typeof read.cursor !== 'boolean')
+    || (read.continueAfterVisibleDeadline !== undefined && typeof read.continueAfterVisibleDeadline !== 'boolean')
     || (read.removedField !== undefined && read.removedField !== null && typeof read.removedField !== 'string')
     || (read.fullEveryMs !== undefined && !(Number.isFinite(read.fullEveryMs) && read.fullEveryMs > 0))
     || (read.forbidden !== undefined && !['purge', 'confirm', 'keep'].includes(read.forbidden));
-  if (invalid) throw serviceError(`source.read: ${known.join(', ')} only (cursor a boolean, removedField a field name, fullEveryMs a positive number, forbidden 'purge', 'confirm' or 'keep')`, 'DATA_INVALID');
+  if (invalid) throw serviceError(`source.read: ${known.join(', ')} only (cursor and continueAfterVisibleDeadline are booleans, removedField a field name, fullEveryMs a positive number, forbidden 'purge', 'confirm' or 'keep')`, 'DATA_INVALID');
 }
 // A method reads a slice, never the collection.
 export const MAX_METHOD_IDS = 200;
@@ -1098,7 +1099,7 @@ export function createDataService({
         if (whole && typeof meta.cursor === 'string' && meta.cursor && Number.isFinite(meta.fullAt) && now() - meta.fullAt < wholeWithin) since = meta.cursor;
       }
       try {
-        const answer = await spec.fetch(wanted, { ...context, since });
+        const answer = await spec.fetch(wanted, { ...context, since, ...(spec.read.continueAfterVisibleDeadline === true ? { isCurrent } : {}) });
         refusedOnce.delete(name);
         return { answer, since, read };
       } catch (error) {
@@ -2156,6 +2157,7 @@ export function createDataService({
           ? { priority: PRIORITIES[priority] ?? PRIORITIES.normal, visible: mode === 'visible' }
           : { priority: PRIORITIES.background, visible: false }),
         whole: true,
+        ...(wholeRead && spec.read?.continueAfterVisibleDeadline === true ? { continueAfterVisibleDeadline: true } : {}),
         ...(spec.gate === true ? { gate: true } : {}),
         // Never run, or run again, once this service is disposed or nobody still asks.
         valid: () => !disposed && cadenceFactor(name) !== Infinity && stillAsked(),
