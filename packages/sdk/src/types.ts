@@ -351,7 +351,10 @@ export interface HostCollection<Rec = unknown> {
   }): () => void;
   /** Follow locally held workforce shifts in one date interval. */
   subscribe(callback: (rows: readonly Rec[]) => void, options: {
-    shiftWindow: { startAt: Iso8601; endAt: Iso8601 };
+    shiftWindow: {
+      startAt: Iso8601; endAt: Iso8601;
+      teamMemberId?: string | number; openShiftIds?: readonly (string | number)[];
+    };
     onError?: (error: unknown) => void;
   }): () => void;
   status(): DataStatus & { complete: boolean };
