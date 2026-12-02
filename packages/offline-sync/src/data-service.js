@@ -1496,7 +1496,7 @@ export function createDataService({
   }
   function refreshMethodAs(wanted, {
     mode = 'silent', priority = 'normal', maxAge = 0, reason = null, fromNow = false, sinceWrite = false, retry = false,
-    stillWanted = null, statusOnly = false,
+    stillWanted = null, visibleWhile = null, statusOnly = false,
   } = {}, context) {
     live();
     const {
@@ -1516,6 +1516,7 @@ export function createDataService({
     const form = formOf(context);
     const batchParam = method.batch || null;
     if (stillWanted !== null && batchParam) return Promise.reject(serviceError('stillWanted needs an unbatched method', 'DATA_UNSUPPORTED'));
+    if (visibleWhile !== null && batchParam) return Promise.reject(serviceError('visibleWhile needs an unbatched method', 'DATA_UNSUPPORTED'));
     const shared = batchParam ? Object.fromEntries(Object.entries(params).filter(([param]) => param !== batchParam)) : params;
     const groupKey = JSON.stringify([form, name, wanted.method, shared]);
     let group = methodGroup(groupKey, name, !!batchParam);
@@ -1784,12 +1785,13 @@ export function createDataService({
         ? { priority: PRIORITIES[priority] ?? PRIORITIES.normal, visible: mode === 'visible' }
         : { priority: PRIORITIES.background, visible: false };
       const askRank = standing.priority - (standing.visible ? PRIORITIES.background + 1 : 0);
-      const job = (key, work, attempts, isCurrent = null) => Promise.resolve(scheduler.request({
+      const job = (key, work, attempts, isCurrent = null, visibleDemand = null) => Promise.resolve(scheduler.request({
         key: lanedKey('data', `${label}:${wanted.method}:${key}`),
         target: laned(label),
         budgetKey: spec.budgetKey || budgetKey,
         reason,
         ...standing,
+        ...(visibleDemand ? { visibleDemand } : {}),
         ...(spec.gate === true ? { gate: true } : {}),
         // Never run, or run again, once this service is disposed or its reads paused.
         valid: () => !disposed && cadenceFactor(name) !== Infinity && (!isCurrent || isCurrent()),
@@ -1805,10 +1807,17 @@ export function createDataService({
           emitStatus();
           return Promise.reject(Object.assign(serviceError(held.error.message, held.error.code), { retryable: false, held: true }));
         }
+        const addAsker = (askers) => {
+          if (stillWanted) askers.wanted.add(stillWanted);
+          else askers.always = true;
+          if (!standing.visible) return;
+          if (stillWanted || visibleWhile) {
+            askers.visible.add(() => (!stillWanted || stillWanted()) && (!visibleWhile || visibleWhile()));
+          } else askers.alwaysVisible = true;
+        };
         const join = (flying) => {
-          if (stillWanted) flying.askers.wanted.add(stillWanted);
-          else flying.askers.always = true;
-          if (!flying.begun && inForeground(name) && typeof scheduler.raise === 'function') {
+          addAsker(flying.askers);
+          if ((!flying.begun || standing.visible) && inForeground(name) && typeof scheduler.raise === 'function') {
             try {
               if (scheduler.raise(lanedKey('data', `${label}:${wanted.method}:${flying.seq}`), standing)) flying.rank = Math.min(flying.rank, askRank);
             } catch (_) { /* the read keeps its rank */ }
@@ -1843,9 +1852,12 @@ export function createDataService({
           rank: askRank,
           voidAtAsk,
           writeMark: null,
-          askers: { always: !stillWanted, wanted: new Set(stillWanted ? [stillWanted] : []) },
+          askers: { always: false, wanted: new Set(), alwaysVisible: false, visible: new Set() },
         };
-        const stillAsked = () => flight.askers.always || [...flight.askers.wanted].some((asker) => { try { return !!asker(); } catch (_) { return false; } });
+        addAsker(flight.askers);
+        const asked = (callbacks) => [...callbacks].some((asker) => { try { return !!asker(); } catch (_) { return false; } });
+        const stillAsked = () => flight.askers.always || asked(flight.askers.wanted);
+        const visibleDemand = () => flight.askers.alwaysVisible || asked(flight.askers.visible);
         group.state.flightSeq = flight.seq;
         group.state.flight = flight;
         const afterDeadline = () => flight.settled && flight.deadlineRetry;
@@ -1863,7 +1875,6 @@ export function createDataService({
             // Taken once: a retry reads after the same writes.
             if (!flight.begun) flight.writeMark = writeMarkNow();
             flight.begun = true;
-            flight.askers.always = true;
             return run(params, null, () => isCurrent() && current(), afterDeadline, helpers?.storing).then((value) => {
               if (group.state.flight === flight && group.state.state === 'fresh') {
                 group.state.answered = {
@@ -1873,7 +1884,7 @@ export function createDataService({
               return value;
             });
           // Queued, it never runs once no asker still waits for it.
-          }, flight.attempts, () => current() && stillAsked());
+          }, flight.attempts, () => current() && (flight.begun || stillAsked()), visibleDemand);
         } catch (error) {
           flight.attempts.settled();
           scheduled = Promise.reject(failed(error, current));
@@ -1946,11 +1957,13 @@ export function createDataService({
 
   function refreshAs(target, {
     mode = 'silent', priority = 'normal', maxAge = 0, reason = null, full = false, fromNow = false, sinceWrite = false, nextAttempt = false,
-    storedChecked = false, retry = false, stillWanted = null, statusOnly = false,
+    storedChecked = false, retry = false, stillWanted = null, visibleWhile = null, statusOnly = false,
   } = {}, context) {
     live();
     const wanted = targetOf(target);
     if (stillWanted !== null && typeof stillWanted !== 'function') return Promise.reject(serviceError('stillWanted must be a function', 'DATA_INVALID'));
+    if (visibleWhile !== null && typeof visibleWhile !== 'function') return Promise.reject(serviceError('visibleWhile must be a function', 'DATA_INVALID'));
+    if (visibleWhile !== null && wanted.method === undefined) return Promise.reject(serviceError('visibleWhile needs an unbatched method', 'DATA_UNSUPPORTED'));
     if (typeof nextAttempt !== 'boolean') return Promise.reject(serviceError('nextAttempt must be true or false', 'DATA_INVALID'));
     if (typeof statusOnly !== 'boolean') return Promise.reject(serviceError('statusOnly must be true or false', 'DATA_INVALID'));
     if (nextAttempt && (wanted.method !== undefined || wanted.query !== undefined || wanted.window !== undefined)) {
@@ -1958,7 +1971,7 @@ export function createDataService({
     }
     if (wanted.method !== undefined) {
       return refreshMethodAs(wanted, {
-        mode, priority, maxAge, reason, fromNow, sinceWrite, retry, stillWanted, statusOnly,
+        mode, priority, maxAge, reason, fromNow, sinceWrite, retry, stillWanted, visibleWhile, statusOnly,
       }, context);
     }
     const { name, label, store, decl } = local(wanted.collection);

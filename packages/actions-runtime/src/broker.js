@@ -177,6 +177,7 @@ export function createBroker({
   // True once the fingerprint reflects the viewer's loaded permissions; answers under any other then leave the device.
   viewerFingerprintSettled = () => false,
   reportReadCode = null,
+  conditionCallerVisibility = null,
   registrationTimeoutMs = 8000,
   callerLinkAfterAnswerMs = 60000,
   inflightJoinTimeoutMs = DEFAULT_RPC_TIMEOUT_MS,
@@ -877,10 +878,19 @@ export function createBroker({
         reject(err('Timeout', `condition '${envelope.condition}' exceeded latencyBudgetMs ${budget}`, { retryable: false, runId: record.runId }));
       }, budget);
     });
+    let callerDisplay;
+    try {
+      callerDisplay = conditionCallerVisibility?.({
+        mpId: identity.mpId, instanceId: envelope.instanceId, tenantId,
+      });
+    } catch (_) { /* A caller without a known surface keeps its normal placement. */ }
     let handled;
     try {
       handled = Promise.resolve(handler(envelope.args, {
         tenantId, signal: deadline.signal,
+        ...(typeof callerDisplay === 'function' ? {
+          visibleWhile: () => !callerSignal?.aborted && callerDisplay() === true,
+        } : {}),
         // Work that survives the reply can check caller ownership without keeping a listener attached.
         ...(callerSignal ? { stillWanted: () => !callerSignal.aborted } : {}),
       }));
