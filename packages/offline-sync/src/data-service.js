@@ -1645,13 +1645,13 @@ export function createDataService({
           return lastAnswered();
         }
       };
-      const unansweredOf = (asked, requested, revision) => (typeof method.prunesWhere === 'function' ? async (records, keyPath, more) => {
+      const unansweredOf = (asked, ranges, revision) => (typeof method.prunesWhere === 'function' ? async (records, keyPath, more) => {
         const answeredKeys = new Set(records.map((record) => String(record[keyPath])));
         const matches = (row) => {
           try { return method.prunesWhere(row, asked) === true; } catch (_) { return false; }
         };
         if (more && method.pruneQuery) return { keys: [], field: null, values: [] };
-        if (!requested) {
+        if (ranges === null) {
           const keys = (await prunable()).filter((row) => !answeredKeys.has(String(row[keyPath])) && matches(row))
             .map((row) => String(row[keyPath]));
           return { keys, field: null, values: [] };
@@ -1659,23 +1659,31 @@ export function createDataService({
         const covered = (row) => matches(row) && (
           revision === null || (Number.isSafeInteger(row._rev) && row._rev <= revision)
         );
-        const { index, range } = wholeRange(requested, 'method prune');
-        const keys = [];
         const unansweredKeys = (rows) => rows.filter((row) => !answeredKeys.has(String(row[keyPath])) && !row._dirty && covered(row))
           .map((row) => String(row[keyPath]));
-        let cursor = null;
-        try {
-          do {
-            // eslint-disable-next-line no-await-in-loop
-            const page = await store.query(index, range, { limit: PAGE_ROWS, cursor, raw: true });
-            keys.push(...unansweredKeys(page.rows));
-            cursor = page.nextCursor;
-          } while (cursor !== null);
-        } catch (error) {
-          if (error?.reason !== 'index-building' || method.strictReceipt === true) throw error;
-          return { keys: unansweredKeys(await lastAnswered()), field: null, values: [], matches: covered };
+        const keys = new Set();
+        let usePriorAnswer = false;
+        for (const requested of ranges) {
+          const { index, range } = wholeRange(requested, 'method prune');
+          if (!store.hasIndex?.(index)) {
+            usePriorAnswer = true;
+            continue;
+          }
+          let cursor = null;
+          try {
+            do {
+              // eslint-disable-next-line no-await-in-loop
+              const page = await store.query(index, range, { limit: PAGE_ROWS, cursor, raw: true });
+              unansweredKeys(page.rows).forEach((key) => keys.add(key));
+              cursor = page.nextCursor;
+            } while (cursor !== null);
+          } catch (error) {
+            if (error?.reason !== 'index-building') throw error;
+            usePriorAnswer = true;
+          }
         }
-        return { keys, field: null, values: [], matches: covered };
+        if (usePriorAnswer) unansweredKeys(await lastAnswered()).forEach((key) => keys.add(key));
+        return { keys: [...keys], field: null, values: [], matches: covered };
       } : null);
       const run = async (asked, ids, isCurrent, afterDeadline = () => false, storing = null) => {
         const current = () => !disposed && isCurrent();
@@ -1701,10 +1709,11 @@ export function createDataService({
           let truncated = false;
           let revision = null;
           const query = method.pruneQuery?.(asked);
-          const requested = query && store.hasIndex?.(query.index) ? query : null;
+          // Ranges require indexed candidates or a prior answer. An empty list has no candidates.
+          const ranges = Array.isArray(query) ? query : (query && store.hasIndex?.(query.index) ? [query] : null);
           await guardedRead(name, async () => {
             if (!batchParam && !current()) return undefined;
-            if (requested && typeof store.readRevision === 'function') {
+            if (ranges?.length && typeof store.readRevision === 'function') {
               revision = await store.readRevision();
               if (!current()) return undefined;
             }
@@ -1717,7 +1726,7 @@ export function createDataService({
             stored = await commitMethod({
               name, label, store, decl,
             }, spec, answer, {
-              touched, turn, startedAt, current, unanswered: unansweredBy(ids, rowKeys) || unansweredOf(asked, requested, revision),
+              touched, turn, startedAt, current, unanswered: unansweredBy(ids, rowKeys) || unansweredOf(asked, ranges, revision),
               strictReceipt: method.strictReceipt === true, retainHeldRevisions: method.retainHeldRevisions === true,
             });
             if (stored && method.strictReceipt === true) stored.receiptRevision = generationOf(name);
