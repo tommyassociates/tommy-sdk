@@ -5,7 +5,7 @@ import {
   HOST_DATA_MP_ID, collectionName, storeNameValid,
 } from '../src/host-store/index.js';
 import { MIGRATION_LEASE_MS } from '../src/host-store/port.js';
-import { HOST_STORE_FEATURES } from '../src/host-store/protocol.js';
+import { HOST_STORE_FEATURES, validateOpen } from '../src/host-store/protocol.js';
 import { DATABASES, identity, createChannelBus } from './helpers/host-databases.js';
 
 const SELECTOR = { authorityOrigin: 'https://api.example.test', viewerId: '7' };
@@ -64,6 +64,39 @@ async function setup(create) {
 }
 
 describe.each(DATABASES)('host store collections on %s', (_name, create) => {
+  it('builds a compound exact lookup without mixing tenants or ID representations', async () => {
+    const { open, database } = await setup(create);
+    testDatabases.push(database);
+    const storeName = 'invitations.items';
+    const lookupIndexes = { byTeamFriend: ['team_id', 'friend_id'] };
+    const old = await open({ storeName });
+    const foreign = Array.from({ length: 105 }, (_, index) => ({ id: String(100 + index), team_id: 45, friend_id: 502 }));
+    const local = { id: '2', team_id: 44, friend_id: '502' };
+    expect((await old.put([...foreign, local, { id: '3', team_id: 44, friend_id: null }])).ok).toBe(true);
+
+    const indexed = await open({ storeName, lookupIndexes });
+    const query = (range) => indexed.query({ index: 'byTeamFriend', ...range });
+    await expect(query({ prefix: ['44'] })).resolves.toEqual({ ok: false, reason: 'unserializable' });
+    await expect(query({ equals: ['44', '502'] })).resolves.toEqual({ ok: false, reason: 'index-building' });
+    const found = await query({ equals: ['44', 502] });
+    expect(found.rows.map(({ value }) => value)).toEqual([local]);
+    expect(found.nextKey).toBeNull();
+    old.refresh(found);
+    expect((await old.put([{ ...local, team_id: '46' }])).ok).toBe(true);
+    await expect(query({ equals: [44, 502] })).resolves.toMatchObject({ rows: [], nextKey: null });
+    await expect(query({ equals: [46, '502'] })).resolves.toMatchObject({ rows: [{ key: '2' }], nextKey: null });
+
+    const { owner, namespace } = validateOpen(openInput({ storeName }));
+    await database.transaction('readwrite', async (tx) => {
+      const store = await tx.get('stores', [owner, namespace]);
+      const revision = store.revision + 1;
+      // A single-field engine advances the store revision and any single-field lookup it maintains.
+      const lookupIndexRevision = store.lookupIndexRevision === store.revision ? revision : store.lookupIndexRevision;
+      await tx.put('stores', { ...store, revision, ...(lookupIndexRevision === undefined ? {} : { lookupIndexRevision }) });
+    });
+    await expect(query({ equals: [46, '502'] })).resolves.toEqual({ ok: false, reason: 'index-building' });
+  });
+
   it('builds an exact ID lookup in bounded pages while older declarations keep writing', async () => {
     const bodyReads = [];
     const { open, port, database } = await setup(() => {

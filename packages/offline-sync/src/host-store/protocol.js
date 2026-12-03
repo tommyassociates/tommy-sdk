@@ -1,6 +1,6 @@
 export const HOST_STORE_VERSION = 1;
 // A host without a feature (an older desktop engine) is never sent its inputs.
-export const HOST_STORE_FEATURES = Object.freeze(['collections', 'indexes', 'eviction', 'migration', 'inspect', 'purge', 'synced-at', 'schema-fingerprint', 'aged-reads', 'open-epoch', 'subject-retire', 'synced-commit', 'atomic-batch-256', 'read-expiry', 'date-indexes', 'whole-read-bounds', 'preserve-cache-indexes', 'carry-in-index', 'compound-date-indexes', 'scoped-carry-in-indexes', 'sparse-indexes', 'lookup-indexes']);
+export const HOST_STORE_FEATURES = Object.freeze(['collections', 'indexes', 'eviction', 'migration', 'inspect', 'purge', 'synced-at', 'schema-fingerprint', 'aged-reads', 'open-epoch', 'subject-retire', 'synced-commit', 'atomic-batch-256', 'read-expiry', 'date-indexes', 'whole-read-bounds', 'preserve-cache-indexes', 'carry-in-index', 'compound-date-indexes', 'scoped-carry-in-indexes', 'sparse-indexes', 'lookup-indexes', 'compound-lookup-indexes']);
 export const HOST_STORE_DATABASE = 'tommy-host-store-v2';
 export const MAX_ROWS = 100;
 export const MAX_COMMIT_ROWS = 256;
@@ -194,12 +194,15 @@ export function validateOpen(input) {
     || Object.keys(sparseIndexes).some((name) => name === 'carryIn'
       || [indexes, dates, scopedCarryInIndexes].some((family) => Object.hasOwn(family, name))))) throw storageError('unserializable');
   if (Object.keys(lookupIndexes).length && (input.policy !== 'cache' || input.identity?.mpId !== HOST_DATA_MP_ID
-    || Object.entries(lookupIndexes).some(([name, fields]) => fields.length !== 1 || name === 'carryIn'
+    || Object.entries(lookupIndexes).some(([name, fields]) => new Set(fields).size !== fields.length || name === 'carryIn'
       || [indexes, dates, scopedCarryInIndexes, sparseIndexes].some((family) => Object.hasOwn(family, name))))) throw storageError('unserializable');
   return { namespace: JSON.stringify([identityKey(input.identity), input.storeName]), owner: ownerKey(input.identity),
     indexes, dateIndexes: Object.fromEntries(Object.entries(dates).filter(([, fields]) => fields.length === 1)),
     compoundDateIndexes: Object.fromEntries(Object.entries(dates).filter(([, fields]) => fields.length === 2)),
-    carryInIndex: carryInIndex?.slice(), scopedCarryInIndexes, sparseIndexes, lookupIndexes, evict, domainMaxBytes: input.limits.domainMaxBytes ?? null };
+    carryInIndex: carryInIndex?.slice(), scopedCarryInIndexes, sparseIndexes,
+    lookupIndexes: Object.fromEntries(Object.entries(lookupIndexes).filter(([, fields]) => fields.length === 1)),
+    compoundLookupIndexes: Object.fromEntries(Object.entries(lookupIndexes).filter(([, fields]) => fields.length > 1)),
+    evict, domainMaxBytes: input.limits.domainMaxBytes ?? null };
 }
 export function validateRead(input) {
   if (!closed(input, ['handle', 'expectedEpoch'], ['keys', 'afterKey', 'limit', 'metadataOnly', 'includeAged', 'includeExpiry', 'wholeReadLimits'])
