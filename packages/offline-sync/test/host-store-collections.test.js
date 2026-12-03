@@ -65,7 +65,7 @@ async function setup(create) {
 }
 
 describe.each(DATABASES)('host store collections on %s', (_name, create) => {
-  it('maintains nested membership postings and refuses an incomplete index', async () => {
+  it('maintains nested membership postings when a large assignment changes', async () => {
     const { open, database } = await setup(create);
     testDatabases.push(database);
     const storeName = 'workforce.locations';
@@ -86,9 +86,44 @@ describe.each(DATABASES)('host store collections on %s', (_name, create) => {
 
     const overflow = location('4', Array.from({ length: 65 }, (_, index) => index + 50));
     expect((await old.put([overflow])).ok).toBe(true);
-    await expect(query(114)).resolves.toEqual({ ok: false, reason: 'unavailable' });
+    expect(keys(await query(114))).toEqual(['4']);
     expect((await old.remove(['4'])).ok).toBe(true);
     expect(keys(await query('114'))).toEqual([]);
+  });
+
+  it('pages exact membership matches across oversized candidates, even through an empty page', async () => {
+    const bodyReads = [];
+    const { open, database } = await setup(() => {
+      const db = create();
+      return { ...db, transaction: (mode, work) => db.transaction(mode, (tx) => work({
+        ...tx,
+        getMany(table, keys) {
+          if (table === 'rows' && keys[0]?.[3] === 'b') bodyReads.push(keys.length);
+          return typeof tx.getMany === 'function' ? tx.getMany(table, keys) : Promise.all(keys.map((key) => tx.get(table, key)));
+        },
+      })) };
+    });
+    testDatabases.push(database);
+    const indexed = await open({
+      storeName: 'workforce.locations', membershipIndexes: { byManagerTag: ['manager_permission', 'permission_tag_ids'] },
+    });
+    const location = (id, tags) => ({ id, manager_permission: { permission_tag_ids: tags } });
+    const tags = Array.from({ length: 65 }, (_, index) => 1000 + index);
+    const overflow = Array.from({ length: 20 }, (_, index) => location(String(3000 + index), index === 17 ? [...tags, '17'] : tags));
+    expect((await indexed.put([location('1000', [17]), ...overflow, location('9000', ['17'])])).ok).toBe(true);
+    const query = (afterKey) => indexed.query({ index: 'byManagerTag', equals: ['17'], limit: 2, afterKey });
+    const first = await query(null);
+    expect(first.rows.map(({ key }) => key)).toEqual(['1000']);
+    expect(first.nextKey).not.toBeNull();
+    const empty = await query(first.nextKey);
+    expect(empty.rows).toEqual([]);
+    expect(empty.nextKey).not.toBeNull();
+    expect(empty.nextKey).not.toBe(first.nextKey);
+    const last = await query(empty.nextKey);
+    expect(last.rows.map(({ key }) => key)).toEqual(['3017', '9000']);
+    expect(last.nextKey).toBeNull();
+    expect([empty.storeRevision, last.storeRevision]).toEqual([first.storeRevision, first.storeRevision]);
+    expect(bodyReads).toEqual([8, 1, 8, 4, 1]);
   });
 
   it('builds a compound exact lookup without mixing tenants or ID representations', async () => {

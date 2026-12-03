@@ -48,8 +48,10 @@ const MEMBERSHIP_INDEX = { kind: 'w', indexes: 'membershipIndexes', revision: 'm
 const DERIVED_INDEXES = [DATE_INDEX, COMPOUND_DATE_INDEX, SPARSE_INDEX, LOOKUP_INDEX, COMPOUND_LOOKUP_INDEX, MEMBERSHIP_INDEX];
 const MEMBERSHIP_VALUES = 64;
 const MEMBERSHIP_BATCH = 32;
+const MEMBERSHIP_OVERFLOW_PAGE = 8;
 const UNINDEXED_MEMBERSHIP = indexValues([null]);
 const postingsOf = (encoded) => (encoded === undefined ? [] : Array.isArray(encoded) ? encoded : [encoded]);
+const membershipList = (value, path) => path.reduce((record, field) => record?.[field], value);
 const CARRY_IN = { kind: 'c', state: 'carryInIndex', entries: 'carryIn' };
 const SCOPED_CARRY_IN = { kind: 'j', state: 'scopedCarryInIndex', entries: 'scopedCarryIn' };
 const CARRY_INDEXES = [CARRY_IN, SCOPED_CARRY_IN];
@@ -239,7 +241,7 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
     if (family === MEMBERSHIP_INDEX) {
       const entries = {};
       for (const [name, path] of Object.entries(indexes)) {
-        const list = path.reduce((record, field) => record?.[field], value);
+        const list = membershipList(value, path);
         if (!list) continue;
         if (!Array.isArray(list) || list.length > MEMBERSHIP_VALUES) {
           entries[name] = [UNINDEXED_MEMBERSHIP];
@@ -621,10 +623,10 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
     return Number.isSafeInteger(expiresAt) && expiresAt > now() ? { ...proof, expiresAt } : null;
   }
   async function readRows(tx, handle, store, metadata, {
-    limit, keyed, metadataOnly, cursorOf, includeAged = false, includeExpiry = false,
+    limit, keyed, metadataOnly, cursorOf, includeAged = false, includeExpiry = false, tailCursor = null,
   }) {
     const result = {
-      epoch: handle.epoch, storeRevision: store.revision, rows: [], nextKey: null,
+      epoch: handle.epoch, storeRevision: store.revision, rows: [], nextKey: tailCursor,
       ...(includeExpiry ? { expiresAt: Number.MAX_SAFE_INTEGER } : {}),
     };
     const ageLimit = includeAged || handle.options.policy === 'authored' ? null : handle.options.limits.maxAgeMs;
@@ -633,6 +635,7 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
     let scanned = 0;
     let lastScanned = null;
     let encodedBytes = bytes(result);
+    const tailBytes = tailCursor === null ? 4 : bytes(JSON.stringify(tailCursor));
     for (const row of metadata) {
       if (scanned >= limit) break;
       if (!row) { scanned += 1; continue; }
@@ -644,7 +647,7 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
       }
       const rowBytes = metadataOnly ? bytes({ key: row.id, value: null, revision: row.revision, bytes: row.bytes }) : row.wireBytes;
       if (!integer(rowBytes)) throw storageError('read-failed');
-      const continuationBytes = keyed ? 0 : bytes(JSON.stringify(cursorOf(row))) - 4;
+      const continuationBytes = keyed ? 0 : bytes(JSON.stringify(cursorOf(row))) - tailBytes;
       if (encodedBytes + rowBytes + (included.length ? 1 : 0) + Math.max(0, continuationBytes) > MAX_READ_BYTES) {
         if (keyed || !scanned) throw storageError('payload-capacity');
         break;
@@ -670,6 +673,40 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
       result.rows.push({ key: row.id, value, revision: row.revision, bytes: row.bytes });
     }
     return result;
+  }
+
+  async function overflowMembershipPage(tx, store, { index, afterKey, headPrefix, path, value }) {
+    if (afterKey != null && !afterKey.startsWith(headPrefix)) throw storageError('unserializable');
+    const [owner, namespace] = store.key;
+    const { generation } = store;
+    const range = prefix(owner, namespace, generation, MEMBERSHIP_INDEX.kind);
+    const bucket = indexEntry(index, UNINDEXED_MEMBERSHIP, '');
+    const after = afterKey == null ? bucket.slice(0, -1) : bucket + afterKey.slice(headPrefix.length);
+    const page = (await tx.scan('rows', range, { after, limit: MEMBERSHIP_OVERFLOW_PAGE + 1 }))
+      .filter((entry) => entry.key[4].startsWith(bucket));
+    if (!page.length) return { matches: [], through: null };
+    const metadata = await getMany(tx, 'rows', page.slice(0, MEMBERSHIP_OVERFLOW_PAGE)
+      .map(({ target }) => rowKey(owner, namespace, generation, META, target)));
+    const batch = [];
+    let bodyBytes = 0;
+    for (const row of metadata) {
+      if (!integer(row?.bytes)) throw storageError('read-failed');
+      bodyBytes += row.bytes;
+      if (bodyBytes > MAX_READ_BYTES) break;
+      batch.push(row);
+    }
+    if (!batch.length) throw storageError('payload-capacity');
+    const bodies = await getMany(tx, 'rows', batch.map(({ id }) => rowKey(owner, namespace, generation, BODY, id)));
+    const matches = [];
+    for (const [offset, { id }] of batch.entries()) {
+      if (typeof bodies[offset]?.json !== 'string') throw storageError('read-failed');
+      const list = membershipList(JSON.parse(bodies[offset].json), path);
+      if (!Array.isArray(list)) throw storageError('unavailable');
+      if (list.some((part) => String(part) === value)) matches.push({ key: [...range, headPrefix + id], target: id });
+    }
+    // Regular postings past this key wait until all preceding overflow rows have been checked.
+    const through = batch.length < page.length ? headPrefix + batch.at(-1).id : null;
+    return { matches, through };
   }
   async function principalStores(tx, selector) {
     const matchesSubject = retirementMatcher(selector);
@@ -887,17 +924,14 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
             if (handle.closed) throw storageError('retired');
             if (!ready) return readFailure('index-building');
             if (rebuild && input.afterKey != null) return readFailure('conflict');
-            if (membership) {
-              const unindexed = indexEntry(input.index, UNINDEXED_MEMBERSHIP, '');
-              const [witness] = await tx.scan('rows', prefix(handle.owner, handle.namespace, store.generation, derivedIndex.kind), {
-                after: unindexed.slice(0, -1), limit: 1,
-              });
-              if (witness?.key[4].startsWith(unindexed)) return readFailure('unavailable');
-            }
           } else if (preserved && Object.hasOwn(store.preservedIndexes || {}, input.index)) {
             await ensurePreservedIndexes(tx, store, store.preservedIndexes);
           }
           tx = projection.wrap(tx, store, handle.epoch);
+          const overflow = membership ? await overflowMembershipPage(tx, store, {
+            index: input.index, afterKey: input.afterKey, headPrefix, path: fields, value: head[0],
+          }) : null;
+          const through = overflow?.through ?? null;
           const start = lower === null ? headPrefix.slice(0, -1) : `${headPrefix}${lower}`;
           const within = (entry) => {
             if (!entry.startsWith(headPrefix)) return false;
@@ -911,13 +945,18 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
             after: input.afterKey ?? start, limit: input.limit + 1,
           });
           for (const entry of page) {
-            if (!within(entry.key[4])) break;
+            if (!within(entry.key[4]) || (through !== null && entry.key[4] > through)) break;
             entries.push(entry);
+          }
+          if (overflow?.matches.length) {
+            entries.push(...overflow.matches);
+            entries.sort((a, b) => (a.key[4] < b.key[4] ? -1 : a.key[4] > b.key[4] ? 1 : 0));
+            if (entries.length > input.limit + 1) entries.length = input.limit + 1;
           }
           const metadata = await getMany(tx, 'rows', entries.map((entry) => rowKey(handle.owner, handle.namespace, store.generation, META, entry.target)));
           const ordered = entries.map((entry, index) => metadata[index] && { ...metadata[index], cursor: entry.key[4] });
           const result = await readRows(tx, handle, store, ordered, { limit: input.limit, keyed: false, metadataOnly: false,
-            cursorOf: (row) => row.cursor, includeAged: input.includeAged === true });
+            cursorOf: (row) => row.cursor, includeAged: input.includeAged === true, tailCursor: through });
           if (handle.closed) throw storageError('retired');
           return result;
         });
