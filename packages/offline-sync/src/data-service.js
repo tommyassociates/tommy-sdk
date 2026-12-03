@@ -244,7 +244,7 @@ function checkMethods(methods) {
   Object.entries(methods).forEach(([name, method]) => {
     if (!METHOD_NAME.test(name)) refuse(`'${name}' is not a method name`);
     if (!method || typeof method !== 'object' || typeof method.fetch !== 'function') refuse(`'${name}' needs a fetch`);
-    const known = ['params', 'fetch', 'batch', 'field', 'cadenceMs', 'available', 'prunesWhere', 'pruneQuery', 'strictReceipt', 'retainHeldKeys', 'retainHeldRevisions'];
+    const known = ['params', 'fetch', 'batch', 'field', 'fieldIndex', 'cadenceMs', 'available', 'prunesWhere', 'pruneQuery', 'strictReceipt', 'retainHeldKeys', 'retainHeldRevisions'];
     if (Object.keys(method).some((field) => !known.includes(field))) refuse(`'${name}' takes ${known.join(', ')} only`);
     const { params } = method;
     if (!params || typeof params !== 'object' || Array.isArray(params)) refuse(`'${name}' needs its params`);
@@ -264,6 +264,9 @@ function checkMethods(methods) {
     if (method.batch !== undefined && (params[method.batch]?.type !== 'ids' || params[method.batch]?.optional)) refuse(`'${name}.batch' must name a required ids param`);
     if (method.cadenceMs !== undefined && !(Number.isFinite(method.cadenceMs) && method.cadenceMs >= 0)) refuse(`'${name}.cadenceMs' must be a duration`);
     if (method.field !== undefined && (!method.batch || typeof method.field !== 'string' || !method.field)) refuse(`'${name}.field' names the row field a batched method's ids name`);
+    if (method.fieldIndex !== undefined && (!method.field || typeof method.fieldIndex !== 'string' || !/^[a-z][a-zA-Z0-9_]{0,31}$/.test(method.fieldIndex))) {
+      refuse(`'${name}.fieldIndex' names an exact lookup index for the batched row field`);
+    }
     if (method.prunesWhere !== undefined && (typeof method.prunesWhere !== 'function' || method.batch)) refuse(`'${name}.prunesWhere' is a row predicate of a method that is not batched`);
     if (method.pruneQuery !== undefined && (typeof method.pruneQuery !== 'function' || !method.prunesWhere || method.strictReceipt)) {
       refuse(`'${name}.pruneQuery' needs a non-strict method with a prune predicate`);
@@ -1588,6 +1591,28 @@ export function createDataService({
     }
     return settle(lookup());
 
+    async function secondaryRows(ids) {
+      if (method.fieldIndex && store.hasLookupIndex?.(method.fieldIndex, method.field)) {
+        const rows = [];
+        let snapshot = null;
+        try {
+          for (const id of ids) {
+            // eslint-disable-next-line no-await-in-loop
+            const page = await store.query(method.fieldIndex, { equals: [String(id)] }, { limit: PAGE_ROWS, raw: true, consistent: true });
+            const version = page.snapshot;
+            if (!page.complete || !Number.isSafeInteger(version?.epoch) || !Number.isSafeInteger(version.storeRevision)
+              || (snapshot && (version.epoch !== snapshot.epoch || version.storeRevision !== snapshot.storeRevision))) return rawRows(store);
+            snapshot = version;
+            rows.push(...page.rows);
+          }
+          return rows;
+        } catch (error) {
+          if (!['index-building', 'conflict', 'unavailable'].includes(error?.reason)) throw error;
+        }
+      }
+      return rawRows(store);
+    }
+
     // Ids whose fetched row the store's bounds evicted: fetched again, never fresh.
     async function evictedIds(ids) {
       if (!method.field || !ids.length) return new Set();
@@ -1605,7 +1630,7 @@ export function createDataService({
       const unresolved = ids.filter((_, index) => !checked[index]);
       if (!unresolved.length) return new Set();
       // Another row may still carry the value after a deletion or reassignment.
-      const held = new Set((await Promise.resolve().then(() => rawRows(store)).catch(() => []) || []).map((row) => row?.[method.field])
+      const held = new Set((await secondaryRows(unresolved).catch(() => []) || []).map((row) => row?.[method.field])
         .filter((value) => value !== undefined && value !== null).map(String));
       return new Set(unresolved.filter((id) => !held.has(String(id))));
     }
@@ -1631,7 +1656,7 @@ export function createDataService({
         const wantedValues = new Set(missing);
         // Another cache writer can reassign a candidate after the scan.
         const matches = (row) => row[method.field] != null && wantedValues.has(String(row[method.field]));
-        const keys = (await rawRows(store)).filter(matches).map((row) => String(row[keyPath]));
+        const keys = (await secondaryRows(missing)).filter(matches).map((row) => String(row[keyPath]));
         return { keys, field: method.field, values: missing, matches };
       } : null);
       // Past the store's whole-read bound, the rows this method last answered stand in for the collection.

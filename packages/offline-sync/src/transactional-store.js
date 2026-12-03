@@ -379,6 +379,7 @@ export function createTransactionalDataStore({ name, keyPath, backend, validate,
     },
     keyOrdered: true,
     hasIndex: (index) => typeof backend.query === 'function' && Array.isArray(backend.indexes) && backend.indexes.includes(index),
+    hasLookupIndex: (index, field) => typeof backend.query === 'function' && backend.lookupIndexes?.[index] === field,
     async readRevision() {
       live();
       const { storeRevision } = await backend.snapshot([], { aged: true });

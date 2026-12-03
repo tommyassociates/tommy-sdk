@@ -13,7 +13,7 @@ const testDatabases = [];
 afterAll(async () => { await Promise.all(testDatabases.map(database => database.close())); });
 function openInput({
   storeName = 'chats.rows', policy = 'cache', schemaVersion = 1, indexes, dateIndexes, limits = {}, who = identity(), schemaFingerprint, preserveCacheIndexes,
-  carryInIndex, scopedCarryInIndexes, sparseIndexes,
+  carryInIndex, scopedCarryInIndexes, sparseIndexes, lookupIndexes,
 } = {}) {
   return {
     identity: who, storeName, policy, schemaVersion,
@@ -25,6 +25,7 @@ function openInput({
     ...(carryInIndex ? { carryInIndex } : {}),
     ...(scopedCarryInIndexes ? { scopedCarryInIndexes } : {}),
     ...(sparseIndexes ? { sparseIndexes } : {}),
+    ...(lookupIndexes ? { lookupIndexes } : {}),
     ...(schemaFingerprint !== undefined ? { schemaFingerprint } : {}),
   };
 }
@@ -63,6 +64,52 @@ async function setup(create) {
 }
 
 describe.each(DATABASES)('host store collections on %s', (_name, create) => {
+  it('builds an exact ID lookup in bounded pages while older declarations keep writing', async () => {
+    const bodyReads = [];
+    const { open, port, database } = await setup(() => {
+      const db = create();
+      return { ...db, transaction: (mode, work) => db.transaction(mode, (tx) => work({
+        ...tx,
+        getMany(table, keys) {
+          if (table === 'rows' && keys[0]?.[3] === 'b') bodyReads.push(keys.length);
+          return typeof tx.getMany === 'function' ? tx.getMany(table, keys) : Promise.all(keys.map((key) => tx.get(table, key)));
+        },
+      })) };
+    });
+    testDatabases.push(database);
+    const storeName = 'workforce.members';
+    const lookupIndexes = { byUserId: 'user_id' };
+    const old = await open({ storeName });
+    const members = Array.from({ length: 205 }, (_, i) => ({ id: String(i + 100), user_id: i + 500 }));
+    expect((await old.put(members.slice(0, 200))).ok).toBe(true);
+    expect((await old.put(members.slice(200))).ok).toBe(true);
+    const indexed = await open({ storeName, lookupIndexes });
+    const query = (value, options) => indexed.query({ index: 'byUserId', equals: [value], ...options });
+    await expect(indexed.query({ index: 'byUserId', prefix: ['70'] })).resolves.toEqual({ ok: false, reason: 'unserializable' });
+    await expect(query('704')).resolves.toEqual({ ok: false, reason: 'index-building' });
+    expect(bodyReads.splice(0)).toEqual([100]);
+
+    const moved = { id: '100', user_id: '704', _dirty: true };
+    expect((await old.put([moved])).ok).toBe(true);
+    await expect(query('704')).resolves.toEqual({ ok: false, reason: 'index-building' });
+    expect(bodyReads.splice(0)).toEqual([100]);
+    const first = await query(704, { limit: 1 });
+    expect(bodyReads.splice(0)).toEqual([5, 1]);
+    expect(first.rows.map(({ value }) => value)).toEqual([moved]);
+    const next = await query('704', { limit: 1, afterKey: first.nextKey });
+    expect(next.rows.map(({ value }) => value)).toEqual([members.at(-1)]);
+    expect(next.nextKey).toBeNull();
+
+    old.refresh(next);
+    expect((await old.remove(['304'])).ok).toBe(true);
+    await expect(query('704')).resolves.toMatchObject({ rows: [{ value: moved }], nextKey: null });
+    await expect(query('500')).resolves.toMatchObject({ rows: [], nextKey: null });
+    const other = await open({ storeName, lookupIndexes, who: identity({ accountId: '99' }) });
+    await expect(other.query({ index: 'byUserId', equals: ['704'] })).resolves.toMatchObject({ rows: [] });
+    await expect(port.open(openInput({ storeName, lookupIndexes, who: identity({ mpId: 'scheduling' }) })))
+      .rejects.toMatchObject({ reason: 'unserializable' });
+  });
+
   it('builds a sparse recurring parent index in bounded batches and reads only members', async () => {
     const bodyReads = [];
     const { open, port, database } = await setup(() => {

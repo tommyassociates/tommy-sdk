@@ -41,7 +41,8 @@ const INDEX = 'x';
 const DATE_INDEX = { kind: 'd', indexes: 'dateIndexes', revision: 'dateIndexRevision', build: 'dateIndexBuild', entries: 'dateIndex' };
 const COMPOUND_DATE_INDEX = { kind: 'q', indexes: 'compoundDateIndexes', revision: 'compoundDateIndexRevision', build: 'compoundDateIndexBuild', entries: 'compoundDateIndex' };
 const SPARSE_INDEX = { kind: 'p', indexes: 'sparseIndexes', revision: 'sparseIndexRevision', build: 'sparseIndexBuild', entries: 'sparseIndex' };
-const DERIVED_INDEXES = [DATE_INDEX, COMPOUND_DATE_INDEX, SPARSE_INDEX];
+const LOOKUP_INDEX = { kind: 'u', indexes: 'lookupIndexes', revision: 'lookupIndexRevision', build: 'lookupIndexBuild', entries: 'lookupIndex' };
+const DERIVED_INDEXES = [DATE_INDEX, COMPOUND_DATE_INDEX, SPARSE_INDEX, LOOKUP_INDEX];
 const CARRY_IN = { kind: 'c', state: 'carryInIndex', entries: 'carryIn' };
 const SCOPED_CARRY_IN = { kind: 'j', state: 'scopedCarryInIndex', entries: 'scopedCarryIn' };
 const CARRY_INDEXES = [CARRY_IN, SCOPED_CARRY_IN];
@@ -228,6 +229,14 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
       return Object.fromEntries(Object.entries(indexes)
         .filter(([, rule]) => value[rule.emptyField] == null && rule.values.includes(value[rule.field]))
         .map(([name]) => [name, '']));
+    }
+    if (family === LOOKUP_INDEX) {
+      const postings = {};
+      for (const [name, [field]] of Object.entries(indexes)) {
+        if (value[field] == null) continue;
+        try { postings[name] = indexValues([String(value[field])]); } catch (_) { /* Unqueryable ID. */ }
+      }
+      return postings;
     }
     const dates = {};
     for (const [name, fields] of Object.entries(indexes)) {
@@ -816,13 +825,18 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
           const bounded = Object.hasOwn(input, 'lower') || Object.hasOwn(input, 'upper');
           if (!fields || head.length > fields.length || (input.equals && head.length !== fields.length)
             || (bounded && head.length >= fields.length)) throw storageError('unserializable');
+          if (derivedIndex === LOOKUP_INDEX) {
+            if (!input.equals || !['string', 'number', 'boolean'].includes(typeof head[0])
+              || (typeof head[0] === 'number' && !Number.isFinite(head[0]))) throw storageError('unserializable');
+            head = [String(head[0])];
+          }
           if (derivedIndex === COMPOUND_DATE_INDEX) {
             const subject = dateSubject(head[0]);
             if (subject === null) throw storageError('unserializable');
             head = [subject, ...head.slice(1)];
           }
           const dateHead = derivedIndex === COMPOUND_DATE_INDEX ? head.slice(1) : head;
-          if (derivedIndex && (!dateHead.every(Number.isFinite)
+          if (derivedIndex && derivedIndex !== LOOKUP_INDEX && (!dateHead.every(Number.isFinite)
             || (Object.hasOwn(input, 'lower') && !Number.isFinite(input.lower))
             || (Object.hasOwn(input, 'upper') && !Number.isFinite(input.upper)))) throw storageError('unserializable');
           const base = `${input.index}\u0000`;
