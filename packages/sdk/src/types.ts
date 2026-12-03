@@ -509,6 +509,8 @@ export interface QueuedWriteReceipt {
   readonly retryAt?: number | null;
   /** Level 21, beside `attachments`: true when the server asked the write to wait (429 Retry-After). */
   readonly throttled?: boolean;
+  /** Level 21, beside `attachments`: 'background' while the host's native transport holds the send (the receipt is then `sending`), otherwise null. */
+  readonly transport?: 'background' | null;
   /** Level 21, on an `expired` receipt: when its files were removed (epoch ms). */
   readonly expiredAt?: number;
 }

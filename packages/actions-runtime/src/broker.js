@@ -272,6 +272,8 @@ export function createBroker({
   // Rows being sent by a drain read as sending and cannot be discarded meanwhile; rows being discarded are never sent.
   const drainingRows = new Set();
   const discardingRows = new Set();
+  // Rows whose transfer was cancelled but whose removal failed: still claimed, so never sent; a later discard retries the removal.
+  const discardPending = new Set();
   let isOnline = online;
   // A write the host keeps durably itself (it answers without the network) runs offline too.
   const keptByHost = (activityDef, envelope, idempotencyKey) => {
@@ -1261,6 +1263,12 @@ export function createBroker({
     try { return attachmentRefsOf(activityDef, envelope); } catch (_) { return null; }
   }
 
+  function nativeHoldsRow(row) {
+    const key = row.envelope?.idempotencyKey;
+    if (typeof attachmentStore?.transport !== 'function' || typeof key !== 'string' || !key || !row.envelope?.activity) return false;
+    try { return !!attachmentStore.transport({ sourceMpId: row.sourceMpId, activity: row.envelope.activity, idempotencyKey: key }); } catch (_) { return false; }
+  }
+
   const rowTenantOf = (row) => row?.owner?.tenantId ?? row?.envelope?.identity?.tenantId;
 
   function otherRowsOfWrite(sourceMpId, activity, idempotencyKey, rowId = null, tenantId = null) {
@@ -2148,6 +2156,8 @@ export function createBroker({
             }
             continue;
           }
+          // A write whose send native holds is left to native: it neither replays nor holds up the rows after it.
+          if (nativeHoldsRow(row)) continue;
           const waitMs = (resendFailures.get(envelope?.idempotencyKey)?.dueAt || 0) - now();
           if (waitMs > 0) {
             wakeDrainIn(waitMs);
@@ -2413,7 +2423,16 @@ export function createBroker({
     },
 
     queuedWrites(sourceMpId) {
-      const queuedAttachmentsOf = (row, state) => {
+      // The host's answer while its native transport holds this write's send: null, or { retryAt, throttled } for a Retry-After wait.
+      const backgroundOf = (row) => {
+        const key = row.envelope?.idempotencyKey;
+        if (typeof attachmentStore?.transport !== 'function' || typeof key !== 'string' || !key) return null;
+        try {
+          const held = attachmentStore.transport({ sourceMpId: row.sourceMpId, activity: row.envelope.activity, idempotencyKey: key });
+          return held && typeof held === 'object' ? held : null;
+        } catch (_) { return null; }
+      };
+      const queuedAttachmentsOf = (row, state, background) => {
         const key = row.envelope.idempotencyKey;
         if (typeof attachmentStore?.describe !== 'function' || typeof key !== 'string' || !key) return {};
         const request = { sourceMpId: row.sourceMpId, activity: row.envelope.activity, idempotencyKey: key };
@@ -2424,13 +2443,16 @@ export function createBroker({
         if (state === 'sending') {
           try { const value = attachmentStore.progress?.(request); progress = Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : null; } catch (_) { progress = null; }
         }
-        const resend = state === 'sending' ? null : resendFailures.get(key);
-        const waiting = Number(resend?.dueAt) > now();
+        // A write native holds takes its wait from native; otherwise only a row not being sent has one.
+        const resend = background || (state !== 'sending' ? resendFailures.get(key) : null);
+        const dueAt = resend?.[background ? 'retryAt' : 'dueAt'];
+        const waiting = Number(dueAt) > now();
         return {
           attachments: files.map((file) => ({ ref: String(file.ref), name: String(file.name ?? ''), size: Number(file.size) || 0, type: String(file.type ?? '') })),
           progress,
-          retryAt: waiting ? resend.dueAt : null,
+          retryAt: waiting ? Number(dueAt) : null,
           throttled: waiting && resend.throttled === true,
+          transport: background ? 'background' : null,
         };
       };
       return ownQueuedRows()
@@ -2438,8 +2460,9 @@ export function createBroker({
         .sort((a, b) => a.seq - b.seq)
         .map((row) => {
           const attempts = Number(row.attempts) || 0;
+          const background = row.refused ? null : backgroundOf(row);
           let state = attempts > 0 ? 'failed' : 'queued';
-          if (queueStore.isHeld?.(row) || drainingRows.has(row.id)) state = 'sending';
+          if (queueStore.isHeld?.(row) || drainingRows.has(row.id) || background) state = 'sending';
           if (row.refused) state = 'refused';
           return {
             id: row.id,
@@ -2450,7 +2473,7 @@ export function createBroker({
             state,
             idempotencyKey: typeof row.envelope.idempotencyKey === 'string' ? row.envelope.idempotencyKey : null,
             ...(summaryOf(row.envelope.summary) ? { summary: summaryOf(row.envelope.summary) } : {}),
-            ...queuedAttachmentsOf(row, state),
+            ...queuedAttachmentsOf(row, state, background),
             ...(row.refused ? {
               refusal: {
                 code: row.refused.refusal?.code ?? null, message: String(row.refused.refusal?.message || ''), status: row.refused.refusal?.status ?? null,
@@ -2575,30 +2598,57 @@ export function createBroker({
 
     outcomesReady() { return outcomes.ready().then(() => outcomes.flush()); },
 
-    async discardQueuedWrite(sourceMpId, id) {
+    // `options.detail` is for the host's own Pending sync (a Mini Program's call never passes it): it answers { ok, code }.
+    async discardQueuedWrite(sourceMpId, id, options = null) {
+      const detail = options?.detail === true;
+      const answer = (ok, code = null) => (detail ? { ok, ...(code ? { code, retryable: false } : {}) } : ok);
       try {
         await queueStore.ready?.();
         await outcomes.ready();
-        if (typeof id !== 'string' || !id || retired) return false;
+        if (typeof id !== 'string' || !id || retired) return answer(false);
         const row = ownQueuedRows().find((queued) => queued.id === id && queued.sourceMpId === sourceMpId);
-        if (!row || !row.envelope?.activity || typeof row.subject === 'string' || queueStore.isHeld?.(row)
-          || drainingRows.has(row.id) || discardingRows.has(row.id)) return false;
+        if (!row || !row.envelope?.activity || typeof row.subject === 'string') return answer(false);
+        const key = row.envelope.idempotencyKey;
+        const request = { sourceMpId: row.sourceMpId, activity: row.envelope.activity, idempotencyKey: key };
+        // A write whose send native holds is discarded by claiming it, cancelling the transfer, then removing it; only the claim lets a held row go.
+        let background = false;
+        try { background = typeof key === 'string' && !!key && typeof attachmentStore?.cancelTransfer === 'function' && !!attachmentStore.transport?.(request); } catch (_) { background = false; }
+        const retrying = discardPending.has(row.id);
+        if (drainingRows.has(row.id) || (discardingRows.has(row.id) && !retrying) || (queueStore.isHeld?.(row) && !background && !retrying)) return answer(false);
         const owner = recordOwner(row.envelope?.identity?.tenantId ?? row.owner?.tenantId);
         // A confirm already sending this write keeps it; one still restoring its sender is stopped.
         const confirming = owner ? inFlightConfirms.get(confirmKeyOf(owner, row.envelope.activity, row.envelope.idempotencyKey)) : null;
-        if (confirming?.started) return false;
+        if (confirming?.started) return answer(false);
         if (confirming) confirming.cancelled = true;
-        // Claimed in the same turn as the check, so a drain starting meanwhile skips it.
+        // Claimed in the same turn as the check, so a drain starting meanwhile skips it, held or not.
         discardingRows.add(row.id);
-        let removed;
-        try { removed = (await queueStore.remove(row.seq)) === true; } finally { discardingRows.delete(row.id); }
+        let removed = false;
+        let keepClaim = false;
+        try {
+          if (background && !retrying) {
+            let cancelled = null;
+            try { cancelled = await attachmentStore.cancelTransfer(request); } catch (_) { cancelled = null; }
+            if (cancelled?.cancelled !== true) {
+              // Past the point of no return, or native could not say: the write keeps sending and the claim goes.
+              if (confirming) confirming.cancelled = false;
+              return answer(false, cancelled?.reason === 'finishing' ? 'WRITE_FINISHING' : null);
+            }
+          }
+          // With the transfer cancelled, removing the row releases the hold. A failed removal leaves the claim so the row is never sent.
+          try { removed = (await queueStore.remove(row.seq)) === true; } catch (error) { if (!background && !retrying) throw error; }
+          if (!removed && (background || retrying)) { discardPending.add(row.id); keepClaim = true; }
+        } finally {
+          if (!keepClaim) discardingRows.delete(row.id);
+        }
         if (removed) {
+          discardPending.delete(row.id);
           const tenantId = rowTenantOf(row);
+          // Only this row's claim goes: while a sibling row of the write still waits, its files and outcome stay.
           if (!otherRowsOfWrite(row.sourceMpId, row.envelope.activity, row.envelope.idempotencyKey, null, tenantId).length) forgetDiscardedOutcome(row, owner);
           await settleAttachments(row.envelope, row.envelope.idempotencyKey, 'discarded', { rowId: row.id, tenantId });
         }
-        return removed;
-      } catch (_) { return false; }
+        return answer(removed);
+      } catch (_) { return answer(false); }
     },
 
     heldWrite(sourceMpId, activity, keyFields) {
