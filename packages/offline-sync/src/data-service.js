@@ -1497,7 +1497,7 @@ export function createDataService({
   }
   function refreshMethodAs(wanted, {
     mode = 'silent', priority = 'normal', maxAge = 0, reason = null, fromNow = false, sinceWrite = false, retry = false,
-    stillWanted = null, visibleWhile = null, statusOnly = false,
+    stillWanted = null, visibleWhile = null, statusOnly = false, refreshGeneration = null,
   } = {}, context) {
     live();
     const {
@@ -1843,9 +1843,11 @@ export function createDataService({
           return Promise.resolve();
         }
         const flying = group.state.flight;
-        if (sharesSinceWrite && flying && !flying.settled && flying.rank <= askRank && flying.voidAtAsk === groupVoid(group)
+        // A generation shares only flights admitted after the same external change.
+        const sameGeneration = refreshGeneration !== null && flying?.refreshGeneration === refreshGeneration;
+        if ((sameGeneration || sharesSinceWrite) && flying && !flying.settled && flying.rank <= askRank && flying.voidAtAsk === groupVoid(group)
           && !flying.attempts.failing() && at - flying.at < METHOD_SHARE_MS
-          && (!flying.begun || (flying.writeMark !== null && flying.writeMark === writeMarkNow()))) {
+          && (!flying.begun || ((sameGeneration || flying.writeMark !== null) && flying.writeMark === writeMarkNow()))) {
           return join(flying);
         }
         if (stillWanted && !(() => { try { return !!stillWanted(); } catch (_) { return false; } })()) return Promise.reject(dropped());
@@ -1861,6 +1863,7 @@ export function createDataService({
           begun: false,
           rank: askRank,
           voidAtAsk,
+          refreshGeneration,
           writeMark: null,
           askers: { always: false, wanted: new Set(), alwaysVisible: false, visible: new Set() },
         };
@@ -1967,7 +1970,7 @@ export function createDataService({
 
   function refreshAs(target, {
     mode = 'silent', priority = 'normal', maxAge = 0, reason = null, full = false, fromNow = false, sinceWrite = false, nextAttempt = false,
-    storedChecked = false, retry = false, stillWanted = null, visibleWhile = null, statusOnly = false,
+    storedChecked = false, retry = false, stillWanted = null, visibleWhile = null, statusOnly = false, refreshGeneration = null,
   } = {}, context) {
     live();
     const wanted = targetOf(target);
@@ -1976,12 +1979,16 @@ export function createDataService({
     if (visibleWhile !== null && wanted.method === undefined) return Promise.reject(serviceError('visibleWhile needs an unbatched method', 'DATA_UNSUPPORTED'));
     if (typeof nextAttempt !== 'boolean') return Promise.reject(serviceError('nextAttempt must be true or false', 'DATA_INVALID'));
     if (typeof statusOnly !== 'boolean') return Promise.reject(serviceError('statusOnly must be true or false', 'DATA_INVALID'));
+    if (refreshGeneration !== null && (!Number.isSafeInteger(refreshGeneration) || refreshGeneration < 1
+      || fromNow !== true || wanted.method === undefined || sinceWrite)) {
+      return Promise.reject(serviceError('refreshGeneration needs a forced method read and a positive integer generation', 'DATA_INVALID'));
+    }
     if (nextAttempt && (wanted.method !== undefined || wanted.query !== undefined || wanted.window !== undefined)) {
       return Promise.reject(serviceError('nextAttempt needs a collection or exact key read', 'DATA_UNSUPPORTED'));
     }
     if (wanted.method !== undefined) {
       return refreshMethodAs(wanted, {
-        mode, priority, maxAge, reason, fromNow, sinceWrite, retry, stillWanted, visibleWhile, statusOnly,
+        mode, priority, maxAge, reason, fromNow, sinceWrite, retry, stillWanted, visibleWhile, statusOnly, refreshGeneration,
       }, context);
     }
     const { name, label, store, decl } = local(wanted.collection);

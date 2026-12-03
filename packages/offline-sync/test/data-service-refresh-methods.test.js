@@ -1256,6 +1256,22 @@ describe('refresh methods', () => {
       expect(held).toHaveLength(3);
     });
 
+    it('shares a forced method read only with other callers at the same refresh generation', async () => {
+      const { data, held, ask } = heldService();
+      const byRange = vi.fn(async () => ({ rows: [] }));
+      declare(data, byRange, { cadenceMs: 0 });
+      const old = ask({ sinceWrite: false, refreshGeneration: 1 }).catch((error) => error);
+      const current = ask({ sinceWrite: false, refreshGeneration: 2 }).catch((error) => error);
+      const joined = ask({ sinceWrite: false, refreshGeneration: 2 }).catch((error) => error);
+      expect(held).toHaveLength(2);
+      await held[0]().catch(() => {});
+      await held[1]();
+      expect(await old).toMatchObject({ code: 'REFRESH_DROPPED' });
+      expect(await current).toMatchObject({ state: 'fresh' });
+      expect(await joined).toMatchObject({ state: 'fresh' });
+      expect(byRange).toHaveBeenCalledTimes(1);
+    });
+
     it('a forced fromNow ask replaces a queued sinceWrite read and the panels that joined it', async () => {
       const { data, held, ask } = heldService({ writeMark: () => 0 });
       const byRange = vi.fn(async () => ({ rows: [] }));
