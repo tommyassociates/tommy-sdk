@@ -330,6 +330,10 @@ export interface HostCollection<Rec = unknown> {
     startAt: Iso8601; endAt: Iso8601; allowTruncated?: boolean;
     teamMemberId?: string | number; clientId?: string | number;
   }): Promise<readonly Rec[] | null>;
+  /** Local persisted Calendar events, with held index coverage and no server freshness claim. */
+  readHeldEventWindow?(window: {
+    startAt: Iso8601; endAt: Iso8601; targetTeamMemberId?: string | number;
+  }): Promise<{ rows: readonly Rec[]; complete: boolean } | null>;
   getMany(keys: readonly string[]): Promise<readonly (Rec | null)[]>;
   query(spec?: { index?: string; equals?: readonly string[]; anyOf?: readonly string[]; limit?: number; cursor?: string | null }):
     Promise<{ rows: readonly Rec[]; nextCursor: string | null; complete: boolean }>;
@@ -347,7 +351,10 @@ export interface HostCollection<Rec = unknown> {
   }): () => void;
   /** Follow locally held workforce shifts in one date interval. */
   subscribe(callback: (rows: readonly Rec[]) => void, options: {
-    shiftWindow: { startAt: Iso8601; endAt: Iso8601 };
+    shiftWindow: {
+      startAt: Iso8601; endAt: Iso8601;
+      teamMemberId?: string | number; openShiftIds?: readonly (string | number)[];
+    };
     onError?: (error: unknown) => void;
   }): () => void;
   status(): DataStatus & { complete: boolean };
