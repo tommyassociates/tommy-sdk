@@ -13,7 +13,7 @@ const testDatabases = [];
 afterAll(async () => { await Promise.all(testDatabases.map(database => database.close())); });
 function openInput({
   storeName = 'chats.rows', policy = 'cache', schemaVersion = 1, indexes, dateIndexes, limits = {}, who = identity(), schemaFingerprint, preserveCacheIndexes,
-  carryInIndex, scopedCarryInIndexes, sparseIndexes, lookupIndexes,
+  carryInIndex, scopedCarryInIndexes, sparseIndexes, lookupIndexes, membershipIndexes,
 } = {}) {
   return {
     identity: who, storeName, policy, schemaVersion,
@@ -26,6 +26,7 @@ function openInput({
     ...(scopedCarryInIndexes ? { scopedCarryInIndexes } : {}),
     ...(sparseIndexes ? { sparseIndexes } : {}),
     ...(lookupIndexes ? { lookupIndexes } : {}),
+    ...(membershipIndexes ? { membershipIndexes } : {}),
     ...(schemaFingerprint !== undefined ? { schemaFingerprint } : {}),
   };
 }
@@ -64,6 +65,32 @@ async function setup(create) {
 }
 
 describe.each(DATABASES)('host store collections on %s', (_name, create) => {
+  it('maintains nested membership postings and refuses an incomplete index', async () => {
+    const { open, database } = await setup(create);
+    testDatabases.push(database);
+    const storeName = 'workforce.locations';
+    const membershipIndexes = { byManagerTag: ['manager_permission', 'permission_tag_ids'] };
+    const location = (id, tags) => ({ id, manager_permission: { permission_tag_ids: tags } });
+    const old = await open({ storeName });
+    await old.put([location('1', [17, '17', 31]), location('2', ['17']), location('3', [145])]);
+    const indexed = await open({ storeName, membershipIndexes });
+    const query = (value) => indexed.query({ index: 'byManagerTag', equals: [value] });
+    const keys = (answer) => answer.rows.map(({ key }) => key);
+    const first = await query('17');
+    expect(keys(first)).toEqual(['1', '2']);
+    expect(keys(await query(31))).toEqual(['1']);
+    old.refresh(first);
+    expect((await old.put([location('1', ['31'])])).ok).toBe(true);
+    expect(keys(await query(17))).toEqual(['2']);
+    expect(keys(await query(31))).toEqual(['1']);
+
+    const overflow = location('4', Array.from({ length: 65 }, (_, index) => index + 50));
+    expect((await old.put([overflow])).ok).toBe(true);
+    await expect(query(114)).resolves.toEqual({ ok: false, reason: 'unavailable' });
+    expect((await old.remove(['4'])).ok).toBe(true);
+    expect(keys(await query('114'))).toEqual([]);
+  });
+
   it('builds a compound exact lookup without mixing tenants or ID representations', async () => {
     const { open, database } = await setup(create);
     testDatabases.push(database);

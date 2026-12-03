@@ -1,6 +1,6 @@
 export const HOST_STORE_VERSION = 1;
 // A host without a feature (an older desktop engine) is never sent its inputs.
-export const HOST_STORE_FEATURES = Object.freeze(['collections', 'indexes', 'eviction', 'migration', 'inspect', 'purge', 'synced-at', 'schema-fingerprint', 'aged-reads', 'open-epoch', 'subject-retire', 'synced-commit', 'atomic-batch-256', 'read-expiry', 'date-indexes', 'whole-read-bounds', 'preserve-cache-indexes', 'carry-in-index', 'compound-date-indexes', 'scoped-carry-in-indexes', 'sparse-indexes', 'lookup-indexes', 'compound-lookup-indexes']);
+export const HOST_STORE_FEATURES = Object.freeze(['collections', 'indexes', 'eviction', 'migration', 'inspect', 'purge', 'synced-at', 'schema-fingerprint', 'aged-reads', 'open-epoch', 'subject-retire', 'synced-commit', 'atomic-batch-256', 'read-expiry', 'date-indexes', 'whole-read-bounds', 'preserve-cache-indexes', 'carry-in-index', 'compound-date-indexes', 'scoped-carry-in-indexes', 'sparse-indexes', 'lookup-indexes', 'compound-lookup-indexes', 'membership-indexes']);
 export const HOST_STORE_DATABASE = 'tommy-host-store-v2';
 export const MAX_ROWS = 100;
 export const MAX_COMMIT_ROWS = 256;
@@ -150,7 +150,7 @@ export function ownerKey(identity) {
   return JSON.stringify([identity.authorityOrigin, identity.viewerId, identity.accountType, identity.accountId, identity.subjectKey]);
 }
 export function validateOpen(input) {
-  if (!closed(input, ['identity', 'storeName', 'policy', 'schemaVersion', 'cacheFingerprint', 'limits'], ['indexes', 'schemaFingerprint', 'expectedEpoch', 'dateIndexes', 'preserveCacheIndexes', 'carryInIndex', 'scopedCarryInIndexes', 'sparseIndexes', 'lookupIndexes'])
+  if (!closed(input, ['identity', 'storeName', 'policy', 'schemaVersion', 'cacheFingerprint', 'limits'], ['indexes', 'schemaFingerprint', 'expectedEpoch', 'dateIndexes', 'preserveCacheIndexes', 'carryInIndex', 'scopedCarryInIndexes', 'sparseIndexes', 'lookupIndexes', 'membershipIndexes'])
     || (input.expectedEpoch !== undefined && !integer(input.expectedEpoch))
     || (input.schemaFingerprint !== undefined && input.schemaFingerprint !== null
       && (typeof input.schemaFingerprint !== 'string' || !input.schemaFingerprint || input.schemaFingerprint.length > 128))
@@ -175,10 +175,11 @@ export function validateOpen(input) {
   const scopedCarryInIndexes = validateIndexes(input.scopedCarryInIndexes);
   const sparseIndexes = validateSparseIndexes(input.sparseIndexes);
   const lookupIndexes = validateIndexes(input.lookupIndexes);
+  const membershipIndexes = validateIndexes(input.membershipIndexes);
   const carryInIndex = input.carryInIndex;
   const indexCount = Object.keys(indexes).length + Object.keys(dates).length
     + Object.keys(scopedCarryInIndexes).length + Object.keys(sparseIndexes).length + Object.keys(lookupIndexes).length
-    + (carryInIndex === undefined ? 0 : 1);
+    + Object.keys(membershipIndexes).length + (carryInIndex === undefined ? 0 : 1);
   if (indexCount > MAX_INDEXES) throw storageError('unserializable');
   if (Object.keys(dates).length && (input.policy !== 'cache' || input.identity?.mpId !== HOST_DATA_MP_ID
     || Object.entries(dates).some(([name, fields]) => fields.length > 2 || new Set(fields).size !== fields.length
@@ -196,13 +197,16 @@ export function validateOpen(input) {
   if (Object.keys(lookupIndexes).length && (input.policy !== 'cache' || input.identity?.mpId !== HOST_DATA_MP_ID
     || Object.entries(lookupIndexes).some(([name, fields]) => new Set(fields).size !== fields.length || name === 'carryIn'
       || [indexes, dates, scopedCarryInIndexes, sparseIndexes].some((family) => Object.hasOwn(family, name))))) throw storageError('unserializable');
+  if (Object.keys(membershipIndexes).length && (input.policy !== 'cache' || input.identity?.mpId !== HOST_DATA_MP_ID
+    || Object.keys(membershipIndexes).some((name) => name === 'carryIn'
+      || [indexes, dates, scopedCarryInIndexes, sparseIndexes, lookupIndexes].some((family) => Object.hasOwn(family, name))))) throw storageError('unserializable');
   return { namespace: JSON.stringify([identityKey(input.identity), input.storeName]), owner: ownerKey(input.identity),
     indexes, dateIndexes: Object.fromEntries(Object.entries(dates).filter(([, fields]) => fields.length === 1)),
     compoundDateIndexes: Object.fromEntries(Object.entries(dates).filter(([, fields]) => fields.length === 2)),
     carryInIndex: carryInIndex?.slice(), scopedCarryInIndexes, sparseIndexes,
     lookupIndexes: Object.fromEntries(Object.entries(lookupIndexes).filter(([, fields]) => fields.length === 1)),
     compoundLookupIndexes: Object.fromEntries(Object.entries(lookupIndexes).filter(([, fields]) => fields.length > 1)),
-    evict, domainMaxBytes: input.limits.domainMaxBytes ?? null };
+    membershipIndexes, evict, domainMaxBytes: input.limits.domainMaxBytes ?? null };
 }
 export function validateRead(input) {
   if (!closed(input, ['handle', 'expectedEpoch'], ['keys', 'afterKey', 'limit', 'metadataOnly', 'includeAged', 'includeExpiry', 'wholeReadLimits'])
