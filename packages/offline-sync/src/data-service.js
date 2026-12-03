@@ -1629,9 +1629,10 @@ export function createDataService({
         if (!missing.length) return { keys: [], field: method.field, values: [] };
         if (method.field === keyPath) return { keys: missing, field: method.field, values: missing };
         const wantedValues = new Set(missing);
-        const keys = (await rawRows(store)).filter((row) => row[method.field] !== undefined && row[method.field] !== null
-          && wantedValues.has(String(row[method.field]))).map((row) => String(row[keyPath]));
-        return { keys, field: method.field, values: missing };
+        // Another cache writer can reassign a candidate after the scan.
+        const matches = (row) => row[method.field] != null && wantedValues.has(String(row[method.field]));
+        const keys = (await rawRows(store)).filter(matches).map((row) => String(row[keyPath]));
+        return { keys, field: method.field, values: missing, matches };
       } : null);
       // Past the store's whole-read bound, the rows this method last answered stand in for the collection.
       const lastAnswered = async () => {
