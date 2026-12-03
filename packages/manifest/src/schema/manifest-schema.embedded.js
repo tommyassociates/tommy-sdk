@@ -132,7 +132,7 @@ export default {
           "uniqueItems": true,
           "items": {
             "type": "string",
-            "pattern": "^(read|write|invoke):([a-z][a-z0-9_]*|[a-z][a-z0-9-]{1,38}[a-z0-9]\\.[a-z][a-z0-9_]*)$"
+            "pattern": "^(read|write|invoke):([a-z][a-z0-9_]*|[a-z][a-z0-9-]{1,38}[a-z0-9]\\.[a-z][a-z0-9_]*|tommy\\.texting\\.[a-z][a-z0-9_]*)$"
           }
         },
         "roles": {
