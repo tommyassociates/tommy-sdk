@@ -1711,7 +1711,7 @@ export function createDataService({
         if (usePriorAnswer) unansweredKeys(await lastAnswered()).forEach((key) => keys.add(key));
         return { keys: [...keys], field: null, values: [], matches: covered };
       } : null);
-      const run = async (asked, ids, isCurrent, afterDeadline = () => false, storing = null) => {
+      const run = async (asked, ids, isCurrent, afterDeadline = () => false, storing = null, stillAsked = () => true) => {
         const current = () => !disposed && isCurrent();
         if (!batchParam && !current()) {
           if (afterDeadline()) return;
@@ -1743,7 +1743,7 @@ export function createDataService({
               revision = await store.readRevision();
               if (!current()) return undefined;
             }
-            return method.fetch(asked, context);
+            return method.fetch(asked, { ...context, canContinue: () => current() && stillAsked() });
           }, async (answer, touched, startedAt, turn) => {
             if (answer && !Array.isArray(answer) && answer.complete === false) {
               truncated = true;
@@ -1914,7 +1914,7 @@ export function createDataService({
             // Taken once: a retry reads after the same writes.
             if (!flight.begun) flight.writeMark = writeMarkNow();
             flight.begun = true;
-            return run(params, null, () => isCurrent() && current(), afterDeadline, helpers?.storing).then((value) => {
+            return run(params, null, () => isCurrent() && current(), afterDeadline, helpers?.storing, stillAsked).then((value) => {
               if (group.state.flight === flight && group.state.state === 'fresh') {
                 group.state.answered = {
                   writeMark: flight.writeMark, at: now(), voidAt: voidAtAsk,

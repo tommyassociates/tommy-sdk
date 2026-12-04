@@ -210,6 +210,33 @@ describe('a refresh method with stillWanted', () => {
     expect(data.status(page).state).toBe('fresh');
   });
 
+  it('exposes whether a running method may issue a continuation as its askers leave or join', async () => {
+    const { data, scheduler, byPage } = service();
+    let interested = true;
+    let methodContext;
+    let finish;
+    byPage.mockImplementation((_params, context) => {
+      methodContext = context;
+      return new Promise((resolve) => { finish = resolve; });
+    });
+    const first = data.refresh(page, { mode: 'visible', stillWanted: () => interested });
+    const [{ job, resolve }] = scheduler.held.splice(0);
+    const running = job.run(job.valid);
+    await settle();
+    const before = methodContext.canContinue?.();
+    interested = false;
+    const afterRetirement = methodContext.canContinue?.();
+    const joined = data.refresh(page, { mode: 'visible', stillWanted: () => true });
+    const afterJoin = methodContext.canContinue?.();
+
+    finish([{ id: '2' }]);
+    resolve(await running);
+    await Promise.all([first, joined]);
+    expect([before, afterRetirement, afterJoin]).toEqual([true, false, true]);
+    expect(byPage).toHaveBeenCalledOnce();
+    data.dispose();
+  });
+
   it('tracks visible method demand separately from a running shared result', async () => {
     const { data, scheduler, byPage } = service();
     let firstWants = true;
