@@ -330,11 +330,11 @@ export interface HostCollection<Rec = unknown> {
     startAt: Iso8601; endAt: Iso8601; allowTruncated?: boolean;
     teamMemberId?: string | number; clientId?: string | number;
   }): Promise<readonly Rec[] | null>;
-  /** Follows an indexed shift interval. Tracked IDs can report confirmed departures without refreshing. */
+  /** Follows an indexed shift interval or only changed tracked IDs, including confirmed departures. */
   subscribeHeldShiftWindow?(
     window: { startAt: Iso8601; endAt: Iso8601 },
     callback: (rows: readonly Rec[], outcome?: { departed: readonly string[] }) => void,
-    options?: { onError?: (error: unknown) => void; trackedIds?: () => readonly string[] },
+    options?: { onError?: (error: unknown) => void; trackedIds?: () => readonly string[]; trackedOnly?: boolean },
   ): Unsubscribe;
   /** Local persisted Calendar events, with held index coverage and no server freshness claim. */
   readHeldEventWindow?(window: {
