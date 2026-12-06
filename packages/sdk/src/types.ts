@@ -334,6 +334,8 @@ export interface HostCollection<Rec = unknown> {
   readHeldEventWindow?(window: {
     startAt: Iso8601; endAt: Iso8601; targetTeamMemberId?: string | number;
   }): Promise<{ rows: readonly Rec[]; complete: boolean } | null>;
+  /** Reads up to 100 addressed user IDs from held indexes without refreshing. */
+  readHeldMembersByUserIds?(ids: readonly string[]): Promise<readonly Rec[] | null>;
   getMany(keys: readonly string[]): Promise<readonly (Rec | null)[]>;
   query(spec?: { index?: string; equals?: readonly string[]; anyOf?: readonly string[]; limit?: number; cursor?: string | null }):
     Promise<{ rows: readonly Rec[]; nextCursor: string | null; complete: boolean }>;
