@@ -330,6 +330,12 @@ export interface HostCollection<Rec = unknown> {
     startAt: Iso8601; endAt: Iso8601; allowTruncated?: boolean;
     teamMemberId?: string | number; clientId?: string | number;
   }): Promise<readonly Rec[] | null>;
+  /** Follows an indexed shift interval without a whole-store fallback. */
+  subscribeHeldShiftWindow?(
+    window: { startAt: Iso8601; endAt: Iso8601 },
+    callback: (rows: readonly Rec[]) => void,
+    options?: { onError?: (error: unknown) => void },
+  ): Unsubscribe;
   /** Local persisted Calendar events, with held index coverage and no server freshness claim. */
   readHeldEventWindow?(window: {
     startAt: Iso8601; endAt: Iso8601; targetTeamMemberId?: string | number;
