@@ -444,6 +444,7 @@ export function createDataService({
   const states = new Map();
   const knownCollections = new Set();
   const listeners = new Set();
+  const absenceListeners = new Map();
   let disposed = false;
   const live = () => { if (disposed) throw serviceError('Data service retired', 'DATA_RETIRED'); };
   const touches = new Map();
@@ -1415,9 +1416,25 @@ export function createDataService({
     group.fetched.set(id, { at, present, rowKey });
     while (group.fetched.size > METHOD_FRESH_KEPT) group.fetched.delete(group.fetched.keys().next().value);
   }
+  async function notifyConfirmedAbsence(name, keys, store, current) {
+    const watching = absenceListeners.get(name);
+    if (!watching?.size) return;
+    for (let offset = 0; offset < keys.length && current(); offset += PAGE_ROWS) {
+      const batch = keys.slice(offset, offset + PAGE_ROWS);
+      // A dirty row or newer write that survived the confirmation still owns its key.
+      // eslint-disable-next-line no-await-in-loop
+      const held = await Promise.all(batch.map((key) => store.getRaw(key))).catch(() => null);
+      if (!held) continue;
+      const confirmedAbsent = batch.filter((_key, index) => !held[index]);
+      if (confirmedAbsent.length && current()) {
+        const notice = { keys: confirmedAbsent, confirmedAbsent };
+        [...watching].forEach((listener) => { try { listener(notice); } catch (_) { /* isolated */ } });
+      }
+    }
+  }
   // Removes only keys named gone, never one changed locally since or unsent.
   async function commitMethod({ name, label, store, decl }, spec, answer, {
-    touched, turn, startedAt, current, unanswered = null, strictReceipt = false, retainHeldRevisions = false,
+    touched, turn, startedAt, current, unanswered = null, strictReceipt = false, retainHeldRevisions = false, exactIds = null,
   }) {
     const keyPath = decl?.keyPath || 'id';
     const rows = Array.isArray(answer) ? answer : answer?.rows;
@@ -1494,6 +1511,10 @@ export function createDataService({
     const after = await Promise.all(keys.map((key) => store.getRaw(key)));
     if (strictReceipt && after.some((row) => !row || row._dirty || row._persistFailed)) throw incomplete();
     await adjustMeta(name, { added: keys.filter((key, at) => !before[at] && after[at]), removed });
+    if (exactIds && !more && absenceListeners.has(name)) {
+      const addressed = new Set(exactIds);
+      await notifyConfirmedAbsence(name, goneKeys.filter((key) => addressed.has(key)), store, current);
+    }
     const revisions = admitted ? after.map((row, at) => (admitted.has(keys[at]) && !row?._dirty
       && !row?._persistFailed && Number.isSafeInteger(row?._rev) ? row._rev : null)) : null;
     return { keys, more, continuation, absent: unanswered ? left.values : null, revisions };
@@ -1754,6 +1775,7 @@ export function createDataService({
             }, spec, answer, {
               touched, turn, startedAt, current, unanswered: unansweredBy(ids, rowKeys) || unansweredOf(asked, ranges, revision),
               strictReceipt: method.strictReceipt === true, retainHeldRevisions: method.retainHeldRevisions === true,
+              exactIds: method.field === (decl?.keyPath || 'id') ? ids : null,
             });
             if (stored && method.strictReceipt === true) stored.receiptRevision = generationOf(name);
             if (stored && method.retainHeldKeys && (stored.continuation !== undefined || !stored.more) && current()) {
@@ -2321,9 +2343,9 @@ export function createDataService({
         },
       });
     },
-    watch(collection, listener) {
+    watch(collection, listener, { confirmedAbsence = false } = {}) {
       live();
-      const { store, label } = local(collection);
+      const { name, store, label } = local(collection);
       const fire = (notice) => {
         const keyed = Array.isArray(notice?.keys) ? { keys: notice.keys.map(String) } : null;
         try { listener(keyed); } catch (_) { /* isolated */ }
@@ -2335,7 +2357,16 @@ export function createDataService({
         else if (event.label === label) fire(event.type === 'purge' ? null : event);
         else if (event.labels?.includes(label)) fire(Array.isArray(event.keysByLabel?.[label]) ? { keys: event.keysByLabel[label] } : null);
       });
-      return held(() => { offStore?.(); offFeed?.(); });
+      if (confirmedAbsence && !absenceListeners.has(name)) absenceListeners.set(name, new Set());
+      const watching = confirmedAbsence ? absenceListeners.get(name) : null;
+      const exact = (notice) => listener(notice);
+      watching?.add(exact);
+      return held(() => {
+        offStore?.();
+        offFeed?.();
+        watching?.delete(exact);
+        if (watching && !watching.size) absenceListeners.delete(name);
+      });
     },
     subscribe(target, callback, { onError, storageMetadata = false } = {}) {
       live();
@@ -2683,12 +2714,14 @@ export function createDataService({
     async purge(collection, options = {}) {
       live();
       const invalid = !options || typeof options !== 'object' || Array.isArray(options)
-        || Object.keys(options).some((field) => !['force', 'keys', 'query'].includes(field))
+        || Object.keys(options).some((field) => !['force', 'keys', 'query', 'confirmed'].includes(field))
         || (options.force !== undefined && typeof options.force !== 'boolean')
         || (options.keys !== undefined && options.keys !== null && !Array.isArray(options.keys))
-        || (options.query !== undefined && options.query !== null && (typeof options.query !== 'object' || Array.isArray(options.query)));
-      if (invalid) throw serviceError('purge: options are force, keys (an array) and query (an index range)', 'DATA_INVALID');
-      const { force = false, keys = null, query = null } = options;
+        || (options.query !== undefined && options.query !== null && (typeof options.query !== 'object' || Array.isArray(options.query)))
+        || (options.confirmed !== undefined && typeof options.confirmed !== 'boolean')
+        || (options.confirmed === true && (!Array.isArray(options.keys) || options.query != null));
+      if (invalid) throw serviceError('purge: expected force, keys, query or an exact confirmed removal', 'DATA_INVALID');
+      const { force = false, keys = null, query = null, confirmed = false } = options;
       const origin = storeMutationOrigin(options);
       const {
         name, label, store, decl,
@@ -2696,6 +2729,7 @@ export function createDataService({
       const keyPath = decl?.keyPath || 'id';
       const range = query ? wholeRange(query, 'purge') : null;
       const whole = !Array.isArray(keys) && !query;
+      const form = formOf(jobContextNow());
       return inTurn(name, async (turn) => {
         // Recorded so a read on its way never brings a purged row back.
         if (Array.isArray(keys)) recordEffect(name, { changedKeys: keys.map(String) });
@@ -2716,6 +2750,10 @@ export function createDataService({
         }
         await adjustMeta(name, whole ? null : { added: [], removed });
         forgetMethods(name);
+        if (confirmed) {
+          await notifyConfirmedAbsence(name, [...new Set(keys.map(String))], store,
+            () => !disposed && formOf(jobContextNow()) === form);
+        }
         return { removed };
       });
     },
