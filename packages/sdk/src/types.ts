@@ -330,9 +330,13 @@ export interface HostCollection<Rec = unknown> {
     startAt: Iso8601; endAt: Iso8601; allowTruncated?: boolean;
     teamMemberId?: string | number; clientId?: string | number;
   }): Promise<readonly Rec[] | null>;
+  /** Bounded local open shifts for an interval, including carry-in. */
+  readHeldOpenShiftWindow?(window: {
+    startAt: Iso8601; endAt: Iso8601; allowTruncated?: boolean;
+  }): Promise<readonly Rec[] | null>;
   /** Follows an indexed shift interval or only changed tracked IDs, including confirmed departures. */
   subscribeHeldShiftWindow?(
-    window: { startAt: Iso8601; endAt: Iso8601 },
+    window: { startAt: Iso8601; endAt: Iso8601; openOnly?: boolean },
     callback: (rows: readonly Rec[], outcome?: { departed: readonly string[] }) => void,
     options?: { onError?: (error: unknown) => void; trackedIds?: () => readonly string[]; trackedOnly?: boolean },
   ): Unsubscribe;

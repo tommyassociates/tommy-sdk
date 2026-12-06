@@ -16,7 +16,7 @@ function compactOrder(value) {
 const fromCompactOrder = (value) => value.replace(/\u0080[\da-f]{4}|[\x01-\x7f]/g, (unit) => String.fromCharCode(
   unit.length === 1 ? unit.charCodeAt(0) - 1 : Number.parseInt(unit.slice(1), 16)
 ));
-const scopedPosting = (table, key) => table === 'rows' && ['q', 'j', 'p'].includes(key[3]);
+const scopedPosting = (table, key) => table === 'rows' && ['q', 'j', 'p', 'h'].includes(key[3]);
 const scopeId = '(SELECT id FROM host_scoped_stores WHERE owner = ? AND namespace = ?)';
 const scopeMatch = 'owner = OLD.owner AND namespace = OLD.namespace';
 const deletedScope = `(SELECT id FROM host_scoped_stores WHERE ${scopeMatch})`;
@@ -42,7 +42,7 @@ async function scanScoped(driver, prefix, after, limit) {
   ]);
   return rows.map(({ position, target }) => {
     const at = fromCompactOrder(position);
-    const boundary = kind === 'j' ? at.indexOf('\u0001') : -1;
+    const boundary = kind === 'j' || kind === 'h' ? at.indexOf('\u0001') : -1;
     const suffix = boundary < 0 ? [at] : [at.slice(0, boundary), at.slice(boundary + 1)];
     return { key: [owner, namespace, generation, kind, ...suffix], target: fromOrdering(target) };
   });

@@ -250,6 +250,63 @@ describe.each(DATABASES)('host store collections on %s', (_name, create) => {
     expect(bodyReads).toEqual([1]);
   });
 
+  it('seeks sparse window starts and carry-in without loading assigned or draft shifts', async () => {
+    const bodyReads = [];
+    const { open, port, database } = await setup(() => {
+      const db = create();
+      return { ...db, transaction: (mode, work) => db.transaction(mode, (tx) => work({
+        ...tx,
+        getMany(table, keys) {
+          if (table === 'rows' && keys[0]?.[3] === 'b') bodyReads.push(...keys.map((key) => key[4]));
+          return typeof tx.getMany === 'function' ? tx.getMany(table, keys) : Promise.all(keys.map((key) => tx.get(table, key)));
+        },
+      })) };
+    });
+    testDatabases.push(database);
+    const storeName = 'workforce.shifts';
+    const start = '2026-11-24T10:00:00Z';
+    const end = '2026-11-24T12:00:00Z';
+    const openRule = {
+      field: 'status', emptyField: 'assignee_id', values: ['published', 'open'],
+      window: { start: 'start_at', end: 'end_at', carryIn: 'openCarryIn' },
+    };
+    const sparseIndexes = { openByStart: openRule };
+    const old = await open({ storeName });
+    const assigned = Array.from({ length: 205 }, (_, i) => ({
+      id: String(100 + i), status: 'published', assignee_id: 12, start_at: start, end_at: end,
+    }));
+    const openShift = { id: '400', status: 'published', assignee_id: null, start_at: start, end_at: end };
+    const carry = { ...openShift, id: '401', start_at: '2026-11-24T09:00:00Z' };
+    const draft = { ...openShift, id: '402', status: 'draft' };
+    const nextDay = { ...openShift, id: '403', start_at: '2026-11-25T10:00:00Z', end_at: '2026-11-25T12:00:00Z' };
+    expect((await old.put(assigned.slice(0, 200))).ok).toBe(true);
+    expect((await old.put([...assigned.slice(200), openShift, carry, draft, nextDay])).ok).toBe(true);
+    await expect(port.open(openInput({ storeName, sparseIndexes, who: identity({ mpId: 'scheduling' }) })))
+      .rejects.toMatchObject({ reason: 'unserializable' });
+    await expect(port.open(openInput({ storeName, sparseIndexes, dateIndexes: { openCarryIn: 'end_at' } })))
+      .rejects.toMatchObject({ reason: 'unserializable' });
+    const indexed = await open({ storeName, sparseIndexes });
+    const lower = Date.parse(start);
+    const starts = () => indexed.query({ index: 'openByStart', lower, upper: Date.parse(end), limit: 4 });
+    const carries = () => indexed.query({ index: 'openCarryIn', lower, limit: 4 });
+    for (const read of [starts, carries]) {
+      await expect(read()).resolves.toMatchObject({ ok: false, reason: 'index-building' });
+      await expect(read()).resolves.toMatchObject({ ok: false, reason: 'index-building' });
+      await expect(read()).resolves.toMatchObject({ rows: expect.any(Array) });
+    }
+    await expect(indexed.query({ index: 'unavailableIndex' })).resolves.toMatchObject({ ok: false });
+    bodyReads.length = 0;
+    await expect(starts()).resolves.toMatchObject({ rows: [{ value: openShift }], nextKey: null });
+    await expect(carries()).resolves.toMatchObject({ rows: [{ value: carry }], nextKey: null });
+    expect(bodyReads).toEqual(['400', '401']);
+
+    const current = await carries();
+    old.refresh(current);
+    expect((await old.put([{ ...openShift, assignee_id: 12 }, { ...carry, status: 'draft' }])).ok).toBe(true);
+    await expect(starts()).resolves.toMatchObject({ rows: [], nextKey: null });
+    await expect(carries()).resolves.toMatchObject({ rows: [], nextKey: null });
+  });
+
   it('indexes exact carry-in in bounded batches and preserves older declarations and dirty rows', async () => {
     const scans = [];
     const { open, database } = await setup(() => {

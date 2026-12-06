@@ -54,7 +54,8 @@ const postingsOf = (encoded) => (encoded === undefined ? [] : Array.isArray(enco
 const membershipList = (value, path) => path.reduce((record, field) => record?.[field], value);
 const CARRY_IN = { kind: 'c', state: 'carryInIndex', entries: 'carryIn' };
 const SCOPED_CARRY_IN = { kind: 'j', state: 'scopedCarryInIndex', entries: 'scopedCarryIn' };
-const CARRY_INDEXES = [CARRY_IN, SCOPED_CARRY_IN];
+const SPARSE_CARRY_IN = { kind: 'h', state: 'sparseCarryInIndex', entries: 'sparseCarryIn' };
+const CARRY_INDEXES = [CARRY_IN, SCOPED_CARRY_IN, SPARSE_CARRY_IN];
 const LRU = 't';
 const DATE_BIAS = 1n << 53n;
 
@@ -86,8 +87,16 @@ function carryEntries(fields, value, id) {
 }
 
 const carryScopeKey = (index, subject) => `${index}:${subject}:`;
+const matchesSparseRule = (rule, value) => value[rule.emptyField] == null && rule.values.includes(value[rule.field]);
 function carryPostings(family, fields, value, id) {
   if (family === CARRY_IN) return carryEntries(fields, value, id);
+  if (family === SPARSE_CARRY_IN) {
+    return Object.entries(fields).flatMap(([index, rule]) => {
+      if (!matchesSparseRule(rule, value)) return [];
+      const scope = carryScopeKey(index, '');
+      return carryEntries([rule.window.start, rule.window.end], value, id).map((entry) => scope + entry);
+    });
+  }
   return Object.entries(fields).flatMap(([index, [field, start, end]]) => {
     const subject = dateSubject(value[field]);
     if (subject === null) return [];
@@ -254,9 +263,16 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
       return entries;
     }
     if (family === SPARSE_INDEX) {
-      return Object.fromEntries(Object.entries(indexes)
-        .filter(([, rule]) => value[rule.emptyField] == null && rule.values.includes(value[rule.field]))
-        .map(([name]) => [name, '']));
+      const entries = {};
+      for (const [name, rule] of Object.entries(indexes)) {
+        if (!matchesSparseRule(rule, value)) continue;
+        if (!rule.window) entries[name] = '';
+        else {
+          const start = Date.parse(value[rule.window.start]);
+          if (Number.isFinite(start)) entries[name] = indexValues([start]);
+        }
+      }
+      return entries;
     }
     if (family === LOOKUP_INDEX || family === COMPOUND_LOOKUP_INDEX) {
       const postings = {};
@@ -297,8 +313,9 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
     }
   }
   async function advanceCarryIn(tx, store, family, fields) {
-    if (store[family.state] && !same(store[family.state].fields, fields)) throw storageError('unavailable');
-    if (store[family.state]?.revision !== store.revision) {
+    const changed = store[family.state] && !same(store[family.state].fields, fields);
+    if (changed && family !== SPARSE_CARRY_IN) throw storageError('unavailable');
+    if (changed || store[family.state]?.revision !== store.revision) {
       store[family.state] = { fields, revision: store.revision, cursor: null, ready: false, clearing: true };
     }
     const index = store[family.state];
@@ -820,6 +837,9 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
           if (Object.keys(identity.scopedCarryInIndexes).length) {
             store.scopedCarryInIndex = { fields: identity.scopedCarryInIndexes, revision: 0, cursor: null, ready: true };
           }
+          if (Object.keys(identity.sparseCarryInIndexes).length) {
+            store.sparseCarryInIndex = { fields: identity.sparseCarryInIndexes, revision: 0, cursor: null, ready: true };
+          }
         } else if (!migration) Object.assign(store, { domainMaxBytes: declared.domainMaxBytes, label, domain: declared.domain });
         if (!migration && extra && Object.keys(extra).length) await ensurePreservedIndexes(tx, store, extra);
         store.touchedAt = now();
@@ -867,15 +887,16 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
       try {
         const handle = getHandle(input.handle);
         const scopedCarry = Object.hasOwn(handle.scopedCarryInIndexes, input.index);
-        if (scopedCarry || (handle.carryInIndex && input.index === 'carryIn')) {
+        const sparseCarry = Object.hasOwn(handle.sparseCarryInIndexes, input.index);
+        if (scopedCarry || sparseCarry || (handle.carryInIndex && input.index === 'carryIn')) {
           const subject = scopedCarry && input.prefix?.length === 1 ? dateSubject(input.prefix[0]) : null;
           if (!Number.isSafeInteger(input.lower) || Math.abs(input.lower) > 8.64e15 || Object.hasOwn(input, 'equals')
             || Object.hasOwn(input, 'upper') || (scopedCarry ? subject === null : Object.hasOwn(input, 'prefix'))) {
             throw storageError('unserializable');
           }
-          const family = scopedCarry ? SCOPED_CARRY_IN : CARRY_IN;
-          const fields = scopedCarry ? handle.scopedCarryInIndexes : handle.carryInIndex;
-          const scope = scopedCarry ? carryScopeKey(input.index, subject) : '';
+          const family = sparseCarry ? SPARSE_CARRY_IN : scopedCarry ? SCOPED_CARRY_IN : CARRY_IN;
+          const fields = sparseCarry ? handle.sparseCarryInIndexes : scopedCarry ? handle.scopedCarryInIndexes : handle.carryInIndex;
+          const scope = sparseCarry ? carryScopeKey(input.index, '') : scopedCarry ? carryScopeKey(input.index, subject) : '';
           return await database.transaction('readwrite', async (tx) => {
             const store = await current(tx, handle, input.expectedEpoch);
             const result = await carryInPage(tx, handle, store, input, family, fields, scope);
@@ -888,7 +909,8 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
         return await database.transaction(derivedIndex || preserved ? 'readwrite' : 'readonly', async (transaction) => {
           let tx = transaction;
           const store = await current(tx, handle, input.expectedEpoch);
-          const fields = derivedIndex === SPARSE_INDEX ? [] : derivedIndex ? handle[derivedIndex.indexes][input.index] : (preserved ? storeIndexes(store) : store.indexes || {})[input.index];
+          const indexedFields = derivedIndex ? handle[derivedIndex.indexes][input.index] : (preserved ? storeIndexes(store) : store.indexes || {})[input.index];
+          const fields = derivedIndex === SPARSE_INDEX ? (indexedFields.window ? [indexedFields.window.start] : []) : indexedFields;
           const membership = derivedIndex === MEMBERSHIP_INDEX;
           const width = membership ? 1 : fields?.length;
           let head = input.equals || input.prefix || [];
