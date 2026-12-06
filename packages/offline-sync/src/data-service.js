@@ -1743,7 +1743,7 @@ export function createDataService({
               revision = await store.readRevision();
               if (!current()) return undefined;
             }
-            return method.fetch(asked, { ...context, canContinue: () => current() && stillAsked() });
+            return method.fetch(asked, { ...context, reason, canContinue: () => current() && stillAsked() });
           }, async (answer, touched, startedAt, turn) => {
             if (answer && !Array.isArray(answer) && answer.complete === false) {
               truncated = true;
