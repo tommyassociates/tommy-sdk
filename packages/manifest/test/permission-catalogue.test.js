@@ -5,7 +5,7 @@ import { validateManifest, loadCatalogue, searchCatalogue, suggestScope } from '
 import { validateFile } from '../src/node.js';
 
 const catalogue = loadCatalogue();
-const SCOPE_RE = /^(read|write|invoke):[a-z][a-z0-9_]*$/;
+const SCOPE_RE = /^(read|write|invoke):([a-z][a-z0-9_]*|tommy\.texting\.[a-z][a-z0-9_]*)$/;
 const REF = fileURLToPath(new URL('./fixtures/reference-manifest.yml', import.meta.url));
 const NON_CAT = fileURLToPath(new URL('./fixtures/broken/permission-not-in-catalogue.yml', import.meta.url));
 

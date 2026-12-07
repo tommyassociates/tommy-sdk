@@ -350,6 +350,27 @@ export default {
       "sensitivity": "low"
     },
     {
+      "scope": "invoke:tommy.texting.preview",
+      "category": "comms",
+      "title": "Preview a text message",
+      "description": "Host texting door: previews one text to one team member (recipient check, segment count and cost) via tommy.texting.preview. Sends nothing and reserves nothing.",
+      "sensitivity": "low"
+    },
+    {
+      "scope": "invoke:tommy.texting.send",
+      "category": "comms",
+      "title": "Send a text message",
+      "description": "Host texting door: queues one text to one team member via tommy.texting.send. The host checks consent, ceilings and billing, then sends and meters the text; the MP never reaches the carrier.",
+      "sensitivity": "high"
+    },
+    {
+      "scope": "invoke:tommy.texting.status",
+      "category": "comms",
+      "title": "Read a text message status",
+      "description": "Host texting door: reads the delivery status of a text this MP queued, via tommy.texting.status.",
+      "sensitivity": "low"
+    },
+    {
       "scope": "invoke:device_camera",
       "category": "device",
       "title": "Use camera",
