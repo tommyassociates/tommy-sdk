@@ -25,6 +25,8 @@ it('returns a consistent indexed snapshot and refuses mixed-revision pages', asy
   expect(query.mock.calls[0][2]).toMatchObject({ consistent: true });
   query.mockResolvedValueOnce(first).mockResolvedValueOnce({ ...second, snapshot: { ...snapshot, storeRevision: 4 } });
   await expect(service.query('workforce.shifts', spec)).rejects.toMatchObject({ name: 'StorageReadError', reason: 'conflict' });
+  query.mockResolvedValueOnce({ ...first, rows: [] }).mockResolvedValueOnce({ ...second, snapshot: { ...snapshot, storeRevision: 4 } });
+  await expect(service.query('workforce.shifts', spec)).rejects.toMatchObject({ name: 'StorageReadError', reason: 'conflict' });
 });
 
 function memoryService(options = {}) {

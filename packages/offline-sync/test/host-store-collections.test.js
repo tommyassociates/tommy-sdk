@@ -5,7 +5,7 @@ import {
   HOST_DATA_MP_ID, collectionName, storeNameValid,
 } from '../src/host-store/index.js';
 import { MIGRATION_LEASE_MS } from '../src/host-store/port.js';
-import { HOST_STORE_FEATURES } from '../src/host-store/protocol.js';
+import { HOST_STORE_FEATURES, validateOpen } from '../src/host-store/protocol.js';
 import { DATABASES, identity, createChannelBus } from './helpers/host-databases.js';
 
 const SELECTOR = { authorityOrigin: 'https://api.example.test', viewerId: '7' };
@@ -13,7 +13,7 @@ const testDatabases = [];
 afterAll(async () => { await Promise.all(testDatabases.map(database => database.close())); });
 function openInput({
   storeName = 'chats.rows', policy = 'cache', schemaVersion = 1, indexes, dateIndexes, limits = {}, who = identity(), schemaFingerprint, preserveCacheIndexes,
-  carryInIndex, scopedCarryInIndexes, sparseIndexes,
+  carryInIndex, scopedCarryInIndexes, sparseIndexes, lookupIndexes, membershipIndexes,
 } = {}) {
   return {
     identity: who, storeName, policy, schemaVersion,
@@ -25,6 +25,8 @@ function openInput({
     ...(carryInIndex ? { carryInIndex } : {}),
     ...(scopedCarryInIndexes ? { scopedCarryInIndexes } : {}),
     ...(sparseIndexes ? { sparseIndexes } : {}),
+    ...(lookupIndexes ? { lookupIndexes } : {}),
+    ...(membershipIndexes ? { membershipIndexes } : {}),
     ...(schemaFingerprint !== undefined ? { schemaFingerprint } : {}),
   };
 }
@@ -63,6 +65,146 @@ async function setup(create) {
 }
 
 describe.each(DATABASES)('host store collections on %s', (_name, create) => {
+  it('maintains nested membership postings when a large assignment changes', async () => {
+    const { open, database } = await setup(create);
+    testDatabases.push(database);
+    const storeName = 'workforce.locations';
+    const membershipIndexes = { byManagerTag: ['manager_permission', 'permission_tag_ids'] };
+    const location = (id, tags) => ({ id, manager_permission: { permission_tag_ids: tags } });
+    const old = await open({ storeName });
+    await old.put([location('1', [17, '17', 31]), location('2', ['17']), location('3', [145])]);
+    const indexed = await open({ storeName, membershipIndexes });
+    const query = (value) => indexed.query({ index: 'byManagerTag', equals: [value] });
+    const keys = (answer) => answer.rows.map(({ key }) => key);
+    const first = await query('17');
+    expect(keys(first)).toEqual(['1', '2']);
+    expect(keys(await query(31))).toEqual(['1']);
+    old.refresh(first);
+    expect((await old.put([location('1', ['31'])])).ok).toBe(true);
+    expect(keys(await query(17))).toEqual(['2']);
+    expect(keys(await query(31))).toEqual(['1']);
+
+    const overflow = location('4', Array.from({ length: 65 }, (_, index) => index + 50));
+    expect((await old.put([overflow])).ok).toBe(true);
+    expect(keys(await query(114))).toEqual(['4']);
+    expect((await old.remove(['4'])).ok).toBe(true);
+    expect(keys(await query('114'))).toEqual([]);
+  });
+
+  it('pages exact membership matches across oversized candidates, even through an empty page', async () => {
+    const bodyReads = [];
+    const { open, database } = await setup(() => {
+      const db = create();
+      return { ...db, transaction: (mode, work) => db.transaction(mode, (tx) => work({
+        ...tx,
+        getMany(table, keys) {
+          if (table === 'rows' && keys[0]?.[3] === 'b') bodyReads.push(keys.length);
+          return typeof tx.getMany === 'function' ? tx.getMany(table, keys) : Promise.all(keys.map((key) => tx.get(table, key)));
+        },
+      })) };
+    });
+    testDatabases.push(database);
+    const indexed = await open({
+      storeName: 'workforce.locations', membershipIndexes: { byManagerTag: ['manager_permission', 'permission_tag_ids'] },
+    });
+    const location = (id, tags) => ({ id, manager_permission: { permission_tag_ids: tags } });
+    const tags = Array.from({ length: 65 }, (_, index) => 1000 + index);
+    const overflow = Array.from({ length: 20 }, (_, index) => location(String(3000 + index), index === 17 ? [...tags, '17'] : tags));
+    expect((await indexed.put([location('1000', [17]), ...overflow, location('9000', ['17'])])).ok).toBe(true);
+    const query = (afterKey) => indexed.query({ index: 'byManagerTag', equals: ['17'], limit: 2, afterKey });
+    const first = await query(null);
+    expect(first.rows.map(({ key }) => key)).toEqual(['1000']);
+    expect(first.nextKey).not.toBeNull();
+    const empty = await query(first.nextKey);
+    expect(empty.rows).toEqual([]);
+    expect(empty.nextKey).not.toBeNull();
+    expect(empty.nextKey).not.toBe(first.nextKey);
+    const last = await query(empty.nextKey);
+    expect(last.rows.map(({ key }) => key)).toEqual(['3017', '9000']);
+    expect(last.nextKey).toBeNull();
+    expect([empty.storeRevision, last.storeRevision]).toEqual([first.storeRevision, first.storeRevision]);
+    expect(bodyReads).toEqual([8, 1, 8, 4, 1]);
+  });
+
+  it('builds a compound exact lookup without mixing tenants or ID representations', async () => {
+    const { open, database } = await setup(create);
+    testDatabases.push(database);
+    const storeName = 'invitations.items';
+    const lookupIndexes = { byTeamFriend: ['team_id', 'friend_id'] };
+    const old = await open({ storeName });
+    const foreign = Array.from({ length: 105 }, (_, index) => ({ id: String(100 + index), team_id: 45, friend_id: 502 }));
+    const local = { id: '2', team_id: 44, friend_id: '502' };
+    expect((await old.put([...foreign, local, { id: '3', team_id: 44, friend_id: null }])).ok).toBe(true);
+
+    const indexed = await open({ storeName, lookupIndexes });
+    const query = (range) => indexed.query({ index: 'byTeamFriend', ...range });
+    await expect(query({ prefix: ['44'] })).resolves.toEqual({ ok: false, reason: 'unserializable' });
+    await expect(query({ equals: ['44', '502'] })).resolves.toEqual({ ok: false, reason: 'index-building' });
+    const found = await query({ equals: ['44', 502] });
+    expect(found.rows.map(({ value }) => value)).toEqual([local]);
+    expect(found.nextKey).toBeNull();
+    old.refresh(found);
+    expect((await old.put([{ ...local, team_id: '46' }])).ok).toBe(true);
+    await expect(query({ equals: [44, 502] })).resolves.toMatchObject({ rows: [], nextKey: null });
+    await expect(query({ equals: [46, '502'] })).resolves.toMatchObject({ rows: [{ key: '2' }], nextKey: null });
+
+    const { owner, namespace } = validateOpen(openInput({ storeName }));
+    await database.transaction('readwrite', async (tx) => {
+      const store = await tx.get('stores', [owner, namespace]);
+      const revision = store.revision + 1;
+      // A single-field engine advances the store revision and any single-field lookup it maintains.
+      const lookupIndexRevision = store.lookupIndexRevision === store.revision ? revision : store.lookupIndexRevision;
+      await tx.put('stores', { ...store, revision, ...(lookupIndexRevision === undefined ? {} : { lookupIndexRevision }) });
+    });
+    await expect(query({ equals: [46, '502'] })).resolves.toEqual({ ok: false, reason: 'index-building' });
+  });
+
+  it('builds an exact ID lookup in bounded pages while older declarations keep writing', async () => {
+    const bodyReads = [];
+    const { open, port, database } = await setup(() => {
+      const db = create();
+      return { ...db, transaction: (mode, work) => db.transaction(mode, (tx) => work({
+        ...tx,
+        getMany(table, keys) {
+          if (table === 'rows' && keys[0]?.[3] === 'b') bodyReads.push(keys.length);
+          return typeof tx.getMany === 'function' ? tx.getMany(table, keys) : Promise.all(keys.map((key) => tx.get(table, key)));
+        },
+      })) };
+    });
+    testDatabases.push(database);
+    const storeName = 'workforce.members';
+    const lookupIndexes = { byUserId: 'user_id' };
+    const old = await open({ storeName });
+    const members = Array.from({ length: 205 }, (_, i) => ({ id: String(i + 100), user_id: i + 500 }));
+    expect((await old.put(members.slice(0, 200))).ok).toBe(true);
+    expect((await old.put(members.slice(200))).ok).toBe(true);
+    const indexed = await open({ storeName, lookupIndexes });
+    const query = (value, options) => indexed.query({ index: 'byUserId', equals: [value], ...options });
+    await expect(indexed.query({ index: 'byUserId', prefix: ['70'] })).resolves.toEqual({ ok: false, reason: 'unserializable' });
+    await expect(query('704')).resolves.toEqual({ ok: false, reason: 'index-building' });
+    expect(bodyReads.splice(0)).toEqual([100]);
+
+    const moved = { id: '100', user_id: '704', _dirty: true };
+    expect((await old.put([moved])).ok).toBe(true);
+    await expect(query('704')).resolves.toEqual({ ok: false, reason: 'index-building' });
+    expect(bodyReads.splice(0)).toEqual([100]);
+    const first = await query(704, { limit: 1 });
+    expect(bodyReads.splice(0)).toEqual([5, 1]);
+    expect(first.rows.map(({ value }) => value)).toEqual([moved]);
+    const next = await query('704', { limit: 1, afterKey: first.nextKey });
+    expect(next.rows.map(({ value }) => value)).toEqual([members.at(-1)]);
+    expect(next.nextKey).toBeNull();
+
+    old.refresh(next);
+    expect((await old.remove(['304'])).ok).toBe(true);
+    await expect(query('704')).resolves.toMatchObject({ rows: [{ value: moved }], nextKey: null });
+    await expect(query('500')).resolves.toMatchObject({ rows: [], nextKey: null });
+    const other = await open({ storeName, lookupIndexes, who: identity({ accountId: '99' }) });
+    await expect(other.query({ index: 'byUserId', equals: ['704'] })).resolves.toMatchObject({ rows: [] });
+    await expect(port.open(openInput({ storeName, lookupIndexes, who: identity({ mpId: 'scheduling' }) })))
+      .rejects.toMatchObject({ reason: 'unserializable' });
+  });
+
   it('builds a sparse recurring parent index in bounded batches and reads only members', async () => {
     const bodyReads = [];
     const { open, port, database } = await setup(() => {
@@ -106,6 +248,63 @@ describe.each(DATABASES)('host store collections on %s', (_name, create) => {
     bodyReads.length = 0;
     await expect(query()).resolves.toMatchObject({ rows: [{ value: parent }], nextKey: null });
     expect(bodyReads).toEqual([1]);
+  });
+
+  it('seeks sparse window starts and carry-in without loading assigned or draft shifts', async () => {
+    const bodyReads = [];
+    const { open, port, database } = await setup(() => {
+      const db = create();
+      return { ...db, transaction: (mode, work) => db.transaction(mode, (tx) => work({
+        ...tx,
+        getMany(table, keys) {
+          if (table === 'rows' && keys[0]?.[3] === 'b') bodyReads.push(...keys.map((key) => key[4]));
+          return typeof tx.getMany === 'function' ? tx.getMany(table, keys) : Promise.all(keys.map((key) => tx.get(table, key)));
+        },
+      })) };
+    });
+    testDatabases.push(database);
+    const storeName = 'workforce.shifts';
+    const start = '2026-11-24T10:00:00Z';
+    const end = '2026-11-24T12:00:00Z';
+    const openRule = {
+      field: 'status', emptyField: 'assignee_id', values: ['published', 'open'],
+      window: { start: 'start_at', end: 'end_at', carryIn: 'openCarryIn' },
+    };
+    const sparseIndexes = { openByStart: openRule };
+    const old = await open({ storeName });
+    const assigned = Array.from({ length: 205 }, (_, i) => ({
+      id: String(100 + i), status: 'published', assignee_id: 12, start_at: start, end_at: end,
+    }));
+    const openShift = { id: '400', status: 'published', assignee_id: null, start_at: start, end_at: end };
+    const carry = { ...openShift, id: '401', start_at: '2026-11-24T09:00:00Z' };
+    const draft = { ...openShift, id: '402', status: 'draft' };
+    const nextDay = { ...openShift, id: '403', start_at: '2026-11-25T10:00:00Z', end_at: '2026-11-25T12:00:00Z' };
+    expect((await old.put(assigned.slice(0, 200))).ok).toBe(true);
+    expect((await old.put([...assigned.slice(200), openShift, carry, draft, nextDay])).ok).toBe(true);
+    await expect(port.open(openInput({ storeName, sparseIndexes, who: identity({ mpId: 'scheduling' }) })))
+      .rejects.toMatchObject({ reason: 'unserializable' });
+    await expect(port.open(openInput({ storeName, sparseIndexes, dateIndexes: { openCarryIn: 'end_at' } })))
+      .rejects.toMatchObject({ reason: 'unserializable' });
+    const indexed = await open({ storeName, sparseIndexes });
+    const lower = Date.parse(start);
+    const starts = () => indexed.query({ index: 'openByStart', lower, upper: Date.parse(end), limit: 4 });
+    const carries = () => indexed.query({ index: 'openCarryIn', lower, limit: 4 });
+    for (const read of [starts, carries]) {
+      await expect(read()).resolves.toMatchObject({ ok: false, reason: 'index-building' });
+      await expect(read()).resolves.toMatchObject({ ok: false, reason: 'index-building' });
+      await expect(read()).resolves.toMatchObject({ rows: expect.any(Array) });
+    }
+    await expect(indexed.query({ index: 'unavailableIndex' })).resolves.toMatchObject({ ok: false });
+    bodyReads.length = 0;
+    await expect(starts()).resolves.toMatchObject({ rows: [{ value: openShift }], nextKey: null });
+    await expect(carries()).resolves.toMatchObject({ rows: [{ value: carry }], nextKey: null });
+    expect(bodyReads).toEqual(['400', '401']);
+
+    const current = await carries();
+    old.refresh(current);
+    expect((await old.put([{ ...openShift, assignee_id: 12 }, { ...carry, status: 'draft' }])).ok).toBe(true);
+    await expect(starts()).resolves.toMatchObject({ rows: [], nextKey: null });
+    await expect(carries()).resolves.toMatchObject({ rows: [], nextKey: null });
   });
 
   it('indexes exact carry-in in bounded batches and preserves older declarations and dirty rows', async () => {

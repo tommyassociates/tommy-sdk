@@ -330,6 +330,22 @@ export interface HostCollection<Rec = unknown> {
     startAt: Iso8601; endAt: Iso8601; allowTruncated?: boolean;
     teamMemberId?: string | number; clientId?: string | number;
   }): Promise<readonly Rec[] | null>;
+  /** Bounded local open shifts for an interval, including carry-in. */
+  readHeldOpenShiftWindow?(window: {
+    startAt: Iso8601; endAt: Iso8601; allowTruncated?: boolean;
+  }): Promise<readonly Rec[] | null>;
+  /** Follows an indexed shift interval or only changed tracked IDs, including confirmed departures. */
+  subscribeHeldShiftWindow?(
+    window: { startAt: Iso8601; endAt: Iso8601; openOnly?: boolean },
+    callback: (rows: readonly Rec[], outcome?: { departed: readonly string[] }) => void,
+    options?: { onError?: (error: unknown) => void; trackedIds?: () => readonly string[]; trackedOnly?: boolean },
+  ): Unsubscribe;
+  /** Local persisted Calendar events, with held index coverage and no server freshness claim. */
+  readHeldEventWindow?(window: {
+    startAt: Iso8601; endAt: Iso8601; targetTeamMemberId?: string | number;
+  }): Promise<{ rows: readonly Rec[]; complete: boolean } | null>;
+  /** Reads up to 100 addressed user IDs from held indexes without refreshing. */
+  readHeldMembersByUserIds?(ids: readonly string[]): Promise<readonly Rec[] | null>;
   getMany(keys: readonly string[]): Promise<readonly (Rec | null)[]>;
   query(spec?: { index?: string; equals?: readonly string[]; anyOf?: readonly string[]; limit?: number; cursor?: string | null }):
     Promise<{ rows: readonly Rec[]; nextCursor: string | null; complete: boolean }>;
@@ -347,7 +363,10 @@ export interface HostCollection<Rec = unknown> {
   }): () => void;
   /** Follow locally held workforce shifts in one date interval. */
   subscribe(callback: (rows: readonly Rec[]) => void, options: {
-    shiftWindow: { startAt: Iso8601; endAt: Iso8601 };
+    shiftWindow: {
+      startAt: Iso8601; endAt: Iso8601;
+      teamMemberId?: string | number; openShiftIds?: readonly (string | number)[];
+    };
     onError?: (error: unknown) => void;
   }): () => void;
   status(): DataStatus & { complete: boolean };
@@ -502,6 +521,8 @@ export interface QueuedWriteReceipt {
   readonly retryAt?: number | null;
   /** Level 21, beside `attachments`: true when the server asked the write to wait (429 Retry-After). */
   readonly throttled?: boolean;
+  /** Level 21, beside `attachments`: 'background' while the host's native transport holds the send (the receipt is then `sending`), otherwise null. */
+  readonly transport?: 'background' | null;
   /** Level 21, on an `expired` receipt: when its files were removed (epoch ms). */
   readonly expiredAt?: number;
 }

@@ -214,14 +214,15 @@ const clean = (row) => (row && typeof row === 'object'
 const copyRow = (row) => (row && typeof row === 'object' ? JSON.parse(JSON.stringify(row)) : row ?? null);
 const asIs = (row) => row ?? null;
 function checkRead(read) {
-  const known = ['cursor', 'removedField', 'fullEveryMs', 'forbidden'];
+  const known = ['cursor', 'removedField', 'fullEveryMs', 'forbidden', 'continueAfterVisibleDeadline'];
   const fields = read && typeof read === 'object' && !Array.isArray(read) ? Object.keys(read) : null;
   const invalid = !fields || fields.some((field) => !known.includes(field))
     || (read.cursor !== undefined && typeof read.cursor !== 'boolean')
+    || (read.continueAfterVisibleDeadline !== undefined && typeof read.continueAfterVisibleDeadline !== 'boolean')
     || (read.removedField !== undefined && read.removedField !== null && typeof read.removedField !== 'string')
     || (read.fullEveryMs !== undefined && !(Number.isFinite(read.fullEveryMs) && read.fullEveryMs > 0))
     || (read.forbidden !== undefined && !['purge', 'confirm', 'keep'].includes(read.forbidden));
-  if (invalid) throw serviceError(`source.read: ${known.join(', ')} only (cursor a boolean, removedField a field name, fullEveryMs a positive number, forbidden 'purge', 'confirm' or 'keep')`, 'DATA_INVALID');
+  if (invalid) throw serviceError(`source.read: ${known.join(', ')} only (cursor and continueAfterVisibleDeadline are booleans, removedField a field name, fullEveryMs a positive number, forbidden 'purge', 'confirm' or 'keep')`, 'DATA_INVALID');
 }
 // A method reads a slice, never the collection.
 export const MAX_METHOD_IDS = 200;
@@ -243,7 +244,7 @@ function checkMethods(methods) {
   Object.entries(methods).forEach(([name, method]) => {
     if (!METHOD_NAME.test(name)) refuse(`'${name}' is not a method name`);
     if (!method || typeof method !== 'object' || typeof method.fetch !== 'function') refuse(`'${name}' needs a fetch`);
-    const known = ['params', 'fetch', 'batch', 'field', 'cadenceMs', 'available', 'prunesWhere', 'pruneQuery', 'strictReceipt', 'retainHeldKeys', 'retainHeldRevisions'];
+    const known = ['params', 'fetch', 'batch', 'field', 'fieldIndex', 'cadenceMs', 'available', 'prunesWhere', 'pruneQuery', 'strictReceipt', 'retainHeldKeys', 'retainHeldRevisions'];
     if (Object.keys(method).some((field) => !known.includes(field))) refuse(`'${name}' takes ${known.join(', ')} only`);
     const { params } = method;
     if (!params || typeof params !== 'object' || Array.isArray(params)) refuse(`'${name}' needs its params`);
@@ -263,6 +264,9 @@ function checkMethods(methods) {
     if (method.batch !== undefined && (params[method.batch]?.type !== 'ids' || params[method.batch]?.optional)) refuse(`'${name}.batch' must name a required ids param`);
     if (method.cadenceMs !== undefined && !(Number.isFinite(method.cadenceMs) && method.cadenceMs >= 0)) refuse(`'${name}.cadenceMs' must be a duration`);
     if (method.field !== undefined && (!method.batch || typeof method.field !== 'string' || !method.field)) refuse(`'${name}.field' names the row field a batched method's ids name`);
+    if (method.fieldIndex !== undefined && (!method.field || typeof method.fieldIndex !== 'string' || !/^[a-z][a-zA-Z0-9_]{0,31}$/.test(method.fieldIndex))) {
+      refuse(`'${name}.fieldIndex' names an exact lookup index for the batched row field`);
+    }
     if (method.prunesWhere !== undefined && (typeof method.prunesWhere !== 'function' || method.batch)) refuse(`'${name}.prunesWhere' is a row predicate of a method that is not batched`);
     if (method.pruneQuery !== undefined && (typeof method.pruneQuery !== 'function' || !method.prunesWhere || method.strictReceipt)) {
       refuse(`'${name}.pruneQuery' needs a non-strict method with a prune predicate`);
@@ -440,6 +444,7 @@ export function createDataService({
   const states = new Map();
   const knownCollections = new Set();
   const listeners = new Set();
+  const absenceListeners = new Map();
   let disposed = false;
   const live = () => { if (disposed) throw serviceError('Data service retired', 'DATA_RETIRED'); };
   const touches = new Map();
@@ -1098,7 +1103,7 @@ export function createDataService({
         if (whole && typeof meta.cursor === 'string' && meta.cursor && Number.isFinite(meta.fullAt) && now() - meta.fullAt < wholeWithin) since = meta.cursor;
       }
       try {
-        const answer = await spec.fetch(wanted, { ...context, since });
+        const answer = await spec.fetch(wanted, { ...context, since, ...(spec.read.continueAfterVisibleDeadline === true ? { isCurrent } : {}) });
         refusedOnce.delete(name);
         return { answer, since, read };
       } catch (error) {
@@ -1411,9 +1416,25 @@ export function createDataService({
     group.fetched.set(id, { at, present, rowKey });
     while (group.fetched.size > METHOD_FRESH_KEPT) group.fetched.delete(group.fetched.keys().next().value);
   }
+  async function notifyConfirmedAbsence(name, keys, store, current) {
+    const watching = absenceListeners.get(name);
+    if (!watching?.size) return;
+    for (let offset = 0; offset < keys.length && current(); offset += PAGE_ROWS) {
+      const batch = keys.slice(offset, offset + PAGE_ROWS);
+      // A dirty row or newer write that survived the confirmation still owns its key.
+      // eslint-disable-next-line no-await-in-loop
+      const held = await Promise.all(batch.map((key) => store.getRaw(key))).catch(() => null);
+      if (!held) continue;
+      const confirmedAbsent = batch.filter((_key, index) => !held[index]);
+      if (confirmedAbsent.length && current()) {
+        const notice = { keys: confirmedAbsent, confirmedAbsent };
+        [...watching].forEach((listener) => { try { listener(notice); } catch (_) { /* isolated */ } });
+      }
+    }
+  }
   // Removes only keys named gone, never one changed locally since or unsent.
   async function commitMethod({ name, label, store, decl }, spec, answer, {
-    touched, turn, startedAt, current, unanswered = null, strictReceipt = false, retainHeldRevisions = false,
+    touched, turn, startedAt, current, unanswered = null, strictReceipt = false, retainHeldRevisions = false, exactIds = null,
   }) {
     const keyPath = decl?.keyPath || 'id';
     const rows = Array.isArray(answer) ? answer : answer?.rows;
@@ -1490,13 +1511,17 @@ export function createDataService({
     const after = await Promise.all(keys.map((key) => store.getRaw(key)));
     if (strictReceipt && after.some((row) => !row || row._dirty || row._persistFailed)) throw incomplete();
     await adjustMeta(name, { added: keys.filter((key, at) => !before[at] && after[at]), removed });
+    if (exactIds && !more && absenceListeners.has(name)) {
+      const addressed = new Set(exactIds);
+      await notifyConfirmedAbsence(name, goneKeys.filter((key) => addressed.has(key)), store, current);
+    }
     const revisions = admitted ? after.map((row, at) => (admitted.has(keys[at]) && !row?._dirty
       && !row?._persistFailed && Number.isSafeInteger(row?._rev) ? row._rev : null)) : null;
     return { keys, more, continuation, absent: unanswered ? left.values : null, revisions };
   }
   function refreshMethodAs(wanted, {
     mode = 'silent', priority = 'normal', maxAge = 0, reason = null, fromNow = false, sinceWrite = false, retry = false,
-    stillWanted = null, statusOnly = false,
+    stillWanted = null, visibleWhile = null, statusOnly = false, refreshGeneration = null,
   } = {}, context) {
     live();
     const {
@@ -1516,6 +1541,7 @@ export function createDataService({
     const form = formOf(context);
     const batchParam = method.batch || null;
     if (stillWanted !== null && batchParam) return Promise.reject(serviceError('stillWanted needs an unbatched method', 'DATA_UNSUPPORTED'));
+    if (visibleWhile !== null && batchParam) return Promise.reject(serviceError('visibleWhile needs an unbatched method', 'DATA_UNSUPPORTED'));
     const shared = batchParam ? Object.fromEntries(Object.entries(params).filter(([param]) => param !== batchParam)) : params;
     const groupKey = JSON.stringify([form, name, wanted.method, shared]);
     let group = methodGroup(groupKey, name, !!batchParam);
@@ -1586,6 +1612,28 @@ export function createDataService({
     }
     return settle(lookup());
 
+    async function secondaryRows(ids) {
+      if (method.fieldIndex && store.hasLookupIndex?.(method.fieldIndex, method.field)) {
+        const rows = [];
+        let snapshot = null;
+        try {
+          for (const id of ids) {
+            // eslint-disable-next-line no-await-in-loop
+            const page = await store.query(method.fieldIndex, { equals: [String(id)] }, { limit: PAGE_ROWS, raw: true, consistent: true });
+            const version = page.snapshot;
+            if (!page.complete || !Number.isSafeInteger(version?.epoch) || !Number.isSafeInteger(version.storeRevision)
+              || (snapshot && (version.epoch !== snapshot.epoch || version.storeRevision !== snapshot.storeRevision))) return rawRows(store);
+            snapshot = version;
+            rows.push(...page.rows);
+          }
+          return rows;
+        } catch (error) {
+          if (!['index-building', 'conflict', 'unavailable'].includes(error?.reason)) throw error;
+        }
+      }
+      return rawRows(store);
+    }
+
     // Ids whose fetched row the store's bounds evicted: fetched again, never fresh.
     async function evictedIds(ids) {
       if (!method.field || !ids.length) return new Set();
@@ -1603,7 +1651,7 @@ export function createDataService({
       const unresolved = ids.filter((_, index) => !checked[index]);
       if (!unresolved.length) return new Set();
       // Another row may still carry the value after a deletion or reassignment.
-      const held = new Set((await Promise.resolve().then(() => rawRows(store)).catch(() => []) || []).map((row) => row?.[method.field])
+      const held = new Set((await secondaryRows(unresolved).catch(() => []) || []).map((row) => row?.[method.field])
         .filter((value) => value !== undefined && value !== null).map(String));
       return new Set(unresolved.filter((id) => !held.has(String(id))));
     }
@@ -1627,9 +1675,10 @@ export function createDataService({
         if (!missing.length) return { keys: [], field: method.field, values: [] };
         if (method.field === keyPath) return { keys: missing, field: method.field, values: missing };
         const wantedValues = new Set(missing);
-        const keys = (await rawRows(store)).filter((row) => row[method.field] !== undefined && row[method.field] !== null
-          && wantedValues.has(String(row[method.field]))).map((row) => String(row[keyPath]));
-        return { keys, field: method.field, values: missing };
+        // Another cache writer can reassign a candidate after the scan.
+        const matches = (row) => row[method.field] != null && wantedValues.has(String(row[method.field]));
+        const keys = (await secondaryRows(missing)).filter(matches).map((row) => String(row[keyPath]));
+        return { keys, field: method.field, values: missing, matches };
       } : null);
       // Past the store's whole-read bound, the rows this method last answered stand in for the collection.
       const lastAnswered = async () => {
@@ -1643,13 +1692,13 @@ export function createDataService({
           return lastAnswered();
         }
       };
-      const unansweredOf = (asked, requested, revision) => (typeof method.prunesWhere === 'function' ? async (records, keyPath, more) => {
+      const unansweredOf = (asked, ranges, revision) => (typeof method.prunesWhere === 'function' ? async (records, keyPath, more) => {
         const answeredKeys = new Set(records.map((record) => String(record[keyPath])));
         const matches = (row) => {
           try { return method.prunesWhere(row, asked) === true; } catch (_) { return false; }
         };
         if (more && method.pruneQuery) return { keys: [], field: null, values: [] };
-        if (!requested) {
+        if (ranges === null) {
           const keys = (await prunable()).filter((row) => !answeredKeys.has(String(row[keyPath])) && matches(row))
             .map((row) => String(row[keyPath]));
           return { keys, field: null, values: [] };
@@ -1657,25 +1706,33 @@ export function createDataService({
         const covered = (row) => matches(row) && (
           revision === null || (Number.isSafeInteger(row._rev) && row._rev <= revision)
         );
-        const { index, range } = wholeRange(requested, 'method prune');
-        const keys = [];
         const unansweredKeys = (rows) => rows.filter((row) => !answeredKeys.has(String(row[keyPath])) && !row._dirty && covered(row))
           .map((row) => String(row[keyPath]));
-        let cursor = null;
-        try {
-          do {
-            // eslint-disable-next-line no-await-in-loop
-            const page = await store.query(index, range, { limit: PAGE_ROWS, cursor, raw: true });
-            keys.push(...unansweredKeys(page.rows));
-            cursor = page.nextCursor;
-          } while (cursor !== null);
-        } catch (error) {
-          if (error?.reason !== 'index-building' || method.strictReceipt === true) throw error;
-          return { keys: unansweredKeys(await lastAnswered()), field: null, values: [], matches: covered };
+        const keys = new Set();
+        let usePriorAnswer = false;
+        for (const requested of ranges) {
+          const { index, range } = wholeRange(requested, 'method prune');
+          if (!store.hasIndex?.(index)) {
+            usePriorAnswer = true;
+            continue;
+          }
+          let cursor = null;
+          try {
+            do {
+              // eslint-disable-next-line no-await-in-loop
+              const page = await store.query(index, range, { limit: PAGE_ROWS, cursor, raw: true });
+              unansweredKeys(page.rows).forEach((key) => keys.add(key));
+              cursor = page.nextCursor;
+            } while (cursor !== null);
+          } catch (error) {
+            if (error?.reason !== 'index-building') throw error;
+            usePriorAnswer = true;
+          }
         }
-        return { keys, field: null, values: [], matches: covered };
+        if (usePriorAnswer) unansweredKeys(await lastAnswered()).forEach((key) => keys.add(key));
+        return { keys: [...keys], field: null, values: [], matches: covered };
       } : null);
-      const run = async (asked, ids, isCurrent, afterDeadline = () => false, storing = null) => {
+      const run = async (asked, ids, isCurrent, afterDeadline = () => false, storing = null, stillAsked = () => true) => {
         const current = () => !disposed && isCurrent();
         if (!batchParam && !current()) {
           if (afterDeadline()) return;
@@ -1699,14 +1756,15 @@ export function createDataService({
           let truncated = false;
           let revision = null;
           const query = method.pruneQuery?.(asked);
-          const requested = query && store.hasIndex?.(query.index) ? query : null;
+          // Ranges require indexed candidates or a prior answer. An empty list has no candidates.
+          const ranges = Array.isArray(query) ? query : (query && store.hasIndex?.(query.index) ? [query] : null);
           await guardedRead(name, async () => {
             if (!batchParam && !current()) return undefined;
-            if (requested && typeof store.readRevision === 'function') {
+            if (ranges?.length && typeof store.readRevision === 'function') {
               revision = await store.readRevision();
               if (!current()) return undefined;
             }
-            return method.fetch(asked, context);
+            return method.fetch(asked, { ...context, reason, canContinue: () => current() && stillAsked() });
           }, async (answer, touched, startedAt, turn) => {
             if (answer && !Array.isArray(answer) && answer.complete === false) {
               truncated = true;
@@ -1715,8 +1773,9 @@ export function createDataService({
             stored = await commitMethod({
               name, label, store, decl,
             }, spec, answer, {
-              touched, turn, startedAt, current, unanswered: unansweredBy(ids, rowKeys) || unansweredOf(asked, requested, revision),
+              touched, turn, startedAt, current, unanswered: unansweredBy(ids, rowKeys) || unansweredOf(asked, ranges, revision),
               strictReceipt: method.strictReceipt === true, retainHeldRevisions: method.retainHeldRevisions === true,
+              exactIds: method.field === (decl?.keyPath || 'id') ? ids : null,
             });
             if (stored && method.strictReceipt === true) stored.receiptRevision = generationOf(name);
             if (stored && method.retainHeldKeys && (stored.continuation !== undefined || !stored.more) && current()) {
@@ -1784,12 +1843,13 @@ export function createDataService({
         ? { priority: PRIORITIES[priority] ?? PRIORITIES.normal, visible: mode === 'visible' }
         : { priority: PRIORITIES.background, visible: false };
       const askRank = standing.priority - (standing.visible ? PRIORITIES.background + 1 : 0);
-      const job = (key, work, attempts, isCurrent = null) => Promise.resolve(scheduler.request({
+      const job = (key, work, attempts, isCurrent = null, visibleDemand = null) => Promise.resolve(scheduler.request({
         key: lanedKey('data', `${label}:${wanted.method}:${key}`),
         target: laned(label),
         budgetKey: spec.budgetKey || budgetKey,
         reason,
         ...standing,
+        ...(visibleDemand ? { visibleDemand } : {}),
         ...(spec.gate === true ? { gate: true } : {}),
         // Never run, or run again, once this service is disposed or its reads paused.
         valid: () => !disposed && cadenceFactor(name) !== Infinity && (!isCurrent || isCurrent()),
@@ -1805,10 +1865,17 @@ export function createDataService({
           emitStatus();
           return Promise.reject(Object.assign(serviceError(held.error.message, held.error.code), { retryable: false, held: true }));
         }
+        const addAsker = (askers) => {
+          if (stillWanted) askers.wanted.add(stillWanted);
+          else askers.always = true;
+          if (!standing.visible) return;
+          if (stillWanted || visibleWhile) {
+            askers.visible.add(() => (!stillWanted || stillWanted()) && (!visibleWhile || visibleWhile()));
+          } else askers.alwaysVisible = true;
+        };
         const join = (flying) => {
-          if (stillWanted) flying.askers.wanted.add(stillWanted);
-          else flying.askers.always = true;
-          if (!flying.begun && inForeground(name) && typeof scheduler.raise === 'function') {
+          addAsker(flying.askers);
+          if ((!flying.begun || standing.visible) && inForeground(name) && typeof scheduler.raise === 'function') {
             try {
               if (scheduler.raise(lanedKey('data', `${label}:${wanted.method}:${flying.seq}`), standing)) flying.rank = Math.min(flying.rank, askRank);
             } catch (_) { /* the read keeps its rank */ }
@@ -1824,9 +1891,11 @@ export function createDataService({
           return Promise.resolve();
         }
         const flying = group.state.flight;
-        if (sharesSinceWrite && flying && !flying.settled && flying.rank <= askRank && flying.voidAtAsk === groupVoid(group)
+        // A generation shares only flights admitted after the same external change.
+        const sameGeneration = refreshGeneration !== null && flying?.refreshGeneration === refreshGeneration;
+        if ((sameGeneration || sharesSinceWrite) && flying && !flying.settled && flying.rank <= askRank && flying.voidAtAsk === groupVoid(group)
           && !flying.attempts.failing() && at - flying.at < METHOD_SHARE_MS
-          && (!flying.begun || (flying.writeMark !== null && flying.writeMark === writeMarkNow()))) {
+          && (!flying.begun || ((sameGeneration || flying.writeMark !== null) && flying.writeMark === writeMarkNow()))) {
           return join(flying);
         }
         if (stillWanted && !(() => { try { return !!stillWanted(); } catch (_) { return false; } })()) return Promise.reject(dropped());
@@ -1842,10 +1911,14 @@ export function createDataService({
           begun: false,
           rank: askRank,
           voidAtAsk,
+          refreshGeneration,
           writeMark: null,
-          askers: { always: !stillWanted, wanted: new Set(stillWanted ? [stillWanted] : []) },
+          askers: { always: false, wanted: new Set(), alwaysVisible: false, visible: new Set() },
         };
-        const stillAsked = () => flight.askers.always || [...flight.askers.wanted].some((asker) => { try { return !!asker(); } catch (_) { return false; } });
+        addAsker(flight.askers);
+        const asked = (callbacks) => [...callbacks].some((asker) => { try { return !!asker(); } catch (_) { return false; } });
+        const stillAsked = () => flight.askers.always || asked(flight.askers.wanted);
+        const visibleDemand = () => flight.askers.alwaysVisible || asked(flight.askers.visible);
         group.state.flightSeq = flight.seq;
         group.state.flight = flight;
         const afterDeadline = () => flight.settled && flight.deadlineRetry;
@@ -1863,8 +1936,7 @@ export function createDataService({
             // Taken once: a retry reads after the same writes.
             if (!flight.begun) flight.writeMark = writeMarkNow();
             flight.begun = true;
-            flight.askers.always = true;
-            return run(params, null, () => isCurrent() && current(), afterDeadline, helpers?.storing).then((value) => {
+            return run(params, null, () => isCurrent() && current(), afterDeadline, helpers?.storing, stillAsked).then((value) => {
               if (group.state.flight === flight && group.state.state === 'fresh') {
                 group.state.answered = {
                   writeMark: flight.writeMark, at: now(), voidAt: voidAtAsk,
@@ -1873,7 +1945,7 @@ export function createDataService({
               return value;
             });
           // Queued, it never runs once no asker still waits for it.
-          }, flight.attempts, () => current() && stillAsked());
+          }, flight.attempts, () => current() && (flight.begun || stillAsked()), visibleDemand);
         } catch (error) {
           flight.attempts.settled();
           scheduled = Promise.reject(failed(error, current));
@@ -1946,19 +2018,25 @@ export function createDataService({
 
   function refreshAs(target, {
     mode = 'silent', priority = 'normal', maxAge = 0, reason = null, full = false, fromNow = false, sinceWrite = false, nextAttempt = false,
-    storedChecked = false, retry = false, stillWanted = null, statusOnly = false,
+    storedChecked = false, retry = false, stillWanted = null, visibleWhile = null, statusOnly = false, refreshGeneration = null,
   } = {}, context) {
     live();
     const wanted = targetOf(target);
     if (stillWanted !== null && typeof stillWanted !== 'function') return Promise.reject(serviceError('stillWanted must be a function', 'DATA_INVALID'));
+    if (visibleWhile !== null && typeof visibleWhile !== 'function') return Promise.reject(serviceError('visibleWhile must be a function', 'DATA_INVALID'));
+    if (visibleWhile !== null && wanted.method === undefined) return Promise.reject(serviceError('visibleWhile needs an unbatched method', 'DATA_UNSUPPORTED'));
     if (typeof nextAttempt !== 'boolean') return Promise.reject(serviceError('nextAttempt must be true or false', 'DATA_INVALID'));
     if (typeof statusOnly !== 'boolean') return Promise.reject(serviceError('statusOnly must be true or false', 'DATA_INVALID'));
+    if (refreshGeneration !== null && (!Number.isSafeInteger(refreshGeneration) || refreshGeneration < 1
+      || fromNow !== true || wanted.method === undefined || sinceWrite)) {
+      return Promise.reject(serviceError('refreshGeneration needs a forced method read and a positive integer generation', 'DATA_INVALID'));
+    }
     if (nextAttempt && (wanted.method !== undefined || wanted.query !== undefined || wanted.window !== undefined)) {
       return Promise.reject(serviceError('nextAttempt needs a collection or exact key read', 'DATA_UNSUPPORTED'));
     }
     if (wanted.method !== undefined) {
       return refreshMethodAs(wanted, {
-        mode, priority, maxAge, reason, fromNow, sinceWrite, retry, stillWanted, statusOnly,
+        mode, priority, maxAge, reason, fromNow, sinceWrite, retry, stillWanted, visibleWhile, statusOnly, refreshGeneration,
       }, context);
     }
     const { name, label, store, decl } = local(wanted.collection);
@@ -2143,6 +2221,7 @@ export function createDataService({
           ? { priority: PRIORITIES[priority] ?? PRIORITIES.normal, visible: mode === 'visible' }
           : { priority: PRIORITIES.background, visible: false }),
         whole: true,
+        ...(wholeRead && spec.read?.continueAfterVisibleDeadline === true ? { continueAfterVisibleDeadline: true } : {}),
         ...(spec.gate === true ? { gate: true } : {}),
         // Never run, or run again, once this service is disposed or nobody still asks.
         valid: () => !disposed && cadenceFactor(name) !== Infinity && stillAsked(),
@@ -2264,9 +2343,9 @@ export function createDataService({
         },
       });
     },
-    watch(collection, listener) {
+    watch(collection, listener, { confirmedAbsence = false } = {}) {
       live();
-      const { store, label } = local(collection);
+      const { name, store, label } = local(collection);
       const fire = (notice) => {
         const keyed = Array.isArray(notice?.keys) ? { keys: notice.keys.map(String) } : null;
         try { listener(keyed); } catch (_) { /* isolated */ }
@@ -2278,7 +2357,16 @@ export function createDataService({
         else if (event.label === label) fire(event.type === 'purge' ? null : event);
         else if (event.labels?.includes(label)) fire(Array.isArray(event.keysByLabel?.[label]) ? { keys: event.keysByLabel[label] } : null);
       });
-      return held(() => { offStore?.(); offFeed?.(); });
+      if (confirmedAbsence && !absenceListeners.has(name)) absenceListeners.set(name, new Set());
+      const watching = confirmedAbsence ? absenceListeners.get(name) : null;
+      const exact = (notice) => listener(notice);
+      watching?.add(exact);
+      return held(() => {
+        offStore?.();
+        offFeed?.();
+        watching?.delete(exact);
+        if (watching && !watching.size) absenceListeners.delete(name);
+      });
     },
     subscribe(target, callback, { onError, storageMetadata = false } = {}) {
       live();
@@ -2626,12 +2714,14 @@ export function createDataService({
     async purge(collection, options = {}) {
       live();
       const invalid = !options || typeof options !== 'object' || Array.isArray(options)
-        || Object.keys(options).some((field) => !['force', 'keys', 'query'].includes(field))
+        || Object.keys(options).some((field) => !['force', 'keys', 'query', 'confirmed'].includes(field))
         || (options.force !== undefined && typeof options.force !== 'boolean')
         || (options.keys !== undefined && options.keys !== null && !Array.isArray(options.keys))
-        || (options.query !== undefined && options.query !== null && (typeof options.query !== 'object' || Array.isArray(options.query)));
-      if (invalid) throw serviceError('purge: options are force, keys (an array) and query (an index range)', 'DATA_INVALID');
-      const { force = false, keys = null, query = null } = options;
+        || (options.query !== undefined && options.query !== null && (typeof options.query !== 'object' || Array.isArray(options.query)))
+        || (options.confirmed !== undefined && typeof options.confirmed !== 'boolean')
+        || (options.confirmed === true && (!Array.isArray(options.keys) || options.query != null));
+      if (invalid) throw serviceError('purge: expected force, keys, query or an exact confirmed removal', 'DATA_INVALID');
+      const { force = false, keys = null, query = null, confirmed = false } = options;
       const origin = storeMutationOrigin(options);
       const {
         name, label, store, decl,
@@ -2639,6 +2729,7 @@ export function createDataService({
       const keyPath = decl?.keyPath || 'id';
       const range = query ? wholeRange(query, 'purge') : null;
       const whole = !Array.isArray(keys) && !query;
+      const form = formOf(jobContextNow());
       return inTurn(name, async (turn) => {
         // Recorded so a read on its way never brings a purged row back.
         if (Array.isArray(keys)) recordEffect(name, { changedKeys: keys.map(String) });
@@ -2659,6 +2750,10 @@ export function createDataService({
         }
         await adjustMeta(name, whole ? null : { added: [], removed });
         forgetMethods(name);
+        if (confirmed) {
+          await notifyConfirmedAbsence(name, [...new Set(keys.map(String))], store,
+            () => !disposed && formOf(jobContextNow()) === form);
+        }
         return { removed };
       });
     },

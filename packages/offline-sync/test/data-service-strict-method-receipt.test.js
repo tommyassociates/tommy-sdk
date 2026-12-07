@@ -59,6 +59,20 @@ describe('strict non-batched method commit receipts', () => {
     expect(data.status('plans')).toMatchObject({ state: 'stale', syncedAt: null });
   });
 
+  it('passes the refresh reason to the source without varying its receipt identity', async () => {
+    const { data } = setup();
+    const fetch = vi.fn(async () => [record()]);
+    install(data, fetch);
+
+    const first = await data.refresh(target(), { mode: 'visible' });
+    const next = await data.refresh(target(), { mode: 'visible', fromNow: true, reason: 'explicitUserRefresh' });
+
+    expect(fetch).toHaveBeenNthCalledWith(1, { client: '1' }, expect.objectContaining({ reason: null }));
+    expect(fetch).toHaveBeenNthCalledWith(2, { client: '1' }, expect.objectContaining({ reason: 'explicitUserRefresh' }));
+    expect(next.keys).toEqual(first.keys);
+    expect(data.status(target()).receipt).toBe(next.receipt);
+  });
+
   it('carries an exact method continuation only on its admitted fresh receipt', async () => {
     const { data } = setup();
     const offline = Object.assign(new Error('offline'), { status: 503, retryable: false });

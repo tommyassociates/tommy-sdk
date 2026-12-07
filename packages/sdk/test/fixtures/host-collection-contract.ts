@@ -41,3 +41,15 @@ clients.subscribe(() => {}, { keys: '1' });
 clients.subscribe(() => {}, { keys: [1] });
 // @ts-expect-error a selected subscription cannot promise non-null rows
 clients.subscribe((_rows: readonly Client[]) => {}, { keys: ['1'] });
+
+type Shift = { id: string; startAt: string };
+declare const shifts: HostCollection<Shift>;
+const window = { startAt: '2026-11-23T14:00:00Z', endAt: '2026-11-24T14:00:00Z' } as const;
+const heldOpenShifts: Promise<readonly Shift[] | null> | undefined = shifts.readHeldOpenShiftWindow?.(window);
+shifts.subscribeHeldShiftWindow?.({ ...window, openOnly: true }, (rows, outcome) => {
+  const held: readonly Shift[] = rows;
+  const departed: readonly string[] | undefined = outcome?.departed;
+  void held;
+  void departed;
+});
+void heldOpenShifts;

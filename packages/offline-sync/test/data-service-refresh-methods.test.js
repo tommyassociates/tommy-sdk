@@ -657,6 +657,33 @@ describe('refresh methods', () => {
     expect((await store.getAllRaw()).map((row) => row.id)).toEqual(['2']);
   });
 
+  it('prunes secondary-ID duplicates only while they still match the missing user', async () => {
+    const { data, store } = service();
+    const byUserIds = vi.fn(async () => ({ rows: [], gone: ['4'] }));
+    data.source('members', {
+      fetch: async () => ({ rows: [] }), methods: methods({ byUserIds }, { field: 'user_id' }),
+    });
+    try {
+      await data.ingest('members', [member(1), member(2, { user_id: '101' }), member(3, { user_id: 101 }), member(4)]);
+      await data.writer('members').put(member(3, { user_id: 101, name: 'unsent edit' }));
+      const scan = store.getAllRaw.bind(store);
+      const scanCandidates = vi.spyOn(store, 'getAllRaw').mockImplementationOnce(async () => {
+        const candidates = await scan();
+        // Another cache writer reassigns one of the duplicate mappings after the scan.
+        await store.put(member(1, { user_id: 105 }), { server: true, silent: true });
+        return candidates;
+      });
+
+      await data.refresh({ collection: 'members', method: 'byUserIds', params: { user_ids: ['101'] } });
+
+      expect(scanCandidates).toHaveBeenCalledTimes(1);
+      expect(await ids(data)).toEqual(['1', '3']);
+      expect(await data.read('members', ['1', '3'])).toMatchObject([
+        { id: '1', user_id: 105 }, { id: '3', user_id: 101, name: 'unsent edit' },
+      ]);
+    } finally { data.dispose(); }
+  });
+
   it('sends its own lookup rather than join a read of only part of the collection (a scoped source)', async () => {
     const { data } = service();
     let release;
@@ -1254,6 +1281,22 @@ describe('refresh methods', () => {
       expect(byRange).toHaveBeenCalledTimes(2);
       expect(await ask()).toMatchObject({ state: 'fresh' });
       expect(held).toHaveLength(3);
+    });
+
+    it('shares a forced method read only with other callers at the same refresh generation', async () => {
+      const { data, held, ask } = heldService();
+      const byRange = vi.fn(async () => ({ rows: [] }));
+      declare(data, byRange, { cadenceMs: 0 });
+      const old = ask({ sinceWrite: false, refreshGeneration: 1 }).catch((error) => error);
+      const current = ask({ sinceWrite: false, refreshGeneration: 2 }).catch((error) => error);
+      const joined = ask({ sinceWrite: false, refreshGeneration: 2 }).catch((error) => error);
+      expect(held).toHaveLength(2);
+      await held[0]().catch(() => {});
+      await held[1]();
+      expect(await old).toMatchObject({ code: 'REFRESH_DROPPED' });
+      expect(await current).toMatchObject({ state: 'fresh' });
+      expect(await joined).toMatchObject({ state: 'fresh' });
+      expect(byRange).toHaveBeenCalledTimes(1);
     });
 
     it('a forced fromNow ask replaces a queued sinceWrite read and the panels that joined it', async () => {

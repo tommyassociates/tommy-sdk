@@ -1,6 +1,6 @@
 export const HOST_STORE_VERSION = 1;
 // A host without a feature (an older desktop engine) is never sent its inputs.
-export const HOST_STORE_FEATURES = Object.freeze(['collections', 'indexes', 'eviction', 'migration', 'inspect', 'purge', 'synced-at', 'schema-fingerprint', 'aged-reads', 'open-epoch', 'subject-retire', 'synced-commit', 'atomic-batch-256', 'read-expiry', 'date-indexes', 'whole-read-bounds', 'preserve-cache-indexes', 'carry-in-index', 'compound-date-indexes', 'scoped-carry-in-indexes', 'sparse-indexes']);
+export const HOST_STORE_FEATURES = Object.freeze(['collections', 'indexes', 'eviction', 'migration', 'inspect', 'purge', 'synced-at', 'schema-fingerprint', 'aged-reads', 'open-epoch', 'subject-retire', 'synced-commit', 'atomic-batch-256', 'read-expiry', 'date-indexes', 'whole-read-bounds', 'preserve-cache-indexes', 'carry-in-index', 'compound-date-indexes', 'scoped-carry-in-indexes', 'sparse-indexes', 'lookup-indexes', 'compound-lookup-indexes', 'membership-indexes', 'sparse-window-indexes']);
 export const HOST_STORE_DATABASE = 'tommy-host-store-v2';
 export const MAX_ROWS = 100;
 export const MAX_COMMIT_ROWS = 256;
@@ -95,12 +95,17 @@ function validateSparseIndexes(indexes) {
   if (!record(indexes) || Object.keys(indexes).length > MAX_INDEXES) throw storageError('unserializable');
   return Object.fromEntries(Object.keys(indexes).sort().map((name) => {
     const rule = indexes[name];
-    if (!INDEX_NAME.test(name) || !closed(rule, ['field', 'emptyField', 'values'])
+    if (!INDEX_NAME.test(name) || !closed(rule, ['field', 'emptyField', 'values'], ['window'])
       || ![rule.field, rule.emptyField].every((field) => typeof field === 'string' && INDEX_FIELD.test(field))
       || rule.field === rule.emptyField || !Array.isArray(rule.values) || !rule.values.length || rule.values.length > 16
       || !Array.from(rule.values).every((value) => typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value))
       || new Set(rule.values).size !== rule.values.length) throw storageError('unserializable');
-    return [name, { field: rule.field, emptyField: rule.emptyField, values: [...rule.values].sort() }];
+    const window = rule.window;
+    if (window !== undefined && (!closed(window, ['start', 'end', 'carryIn'])
+      || ![window.start, window.end].every((field) => typeof field === 'string' && INDEX_FIELD.test(field))
+      || window.start === window.end || typeof window.carryIn !== 'string' || !INDEX_NAME.test(window.carryIn))) throw storageError('unserializable');
+    return [name, { field: rule.field, emptyField: rule.emptyField, values: [...rule.values].sort(),
+      ...(window ? { window: { start: window.start, end: window.end, carryIn: window.carryIn } } : {}) }];
   }));
 }
 function sortableNumber(value) {
@@ -150,7 +155,7 @@ export function ownerKey(identity) {
   return JSON.stringify([identity.authorityOrigin, identity.viewerId, identity.accountType, identity.accountId, identity.subjectKey]);
 }
 export function validateOpen(input) {
-  if (!closed(input, ['identity', 'storeName', 'policy', 'schemaVersion', 'cacheFingerprint', 'limits'], ['indexes', 'schemaFingerprint', 'expectedEpoch', 'dateIndexes', 'preserveCacheIndexes', 'carryInIndex', 'scopedCarryInIndexes', 'sparseIndexes'])
+  if (!closed(input, ['identity', 'storeName', 'policy', 'schemaVersion', 'cacheFingerprint', 'limits'], ['indexes', 'schemaFingerprint', 'expectedEpoch', 'dateIndexes', 'preserveCacheIndexes', 'carryInIndex', 'scopedCarryInIndexes', 'sparseIndexes', 'lookupIndexes', 'membershipIndexes'])
     || (input.expectedEpoch !== undefined && !integer(input.expectedEpoch))
     || (input.schemaFingerprint !== undefined && input.schemaFingerprint !== null
       && (typeof input.schemaFingerprint !== 'string' || !input.schemaFingerprint || input.schemaFingerprint.length > 128))
@@ -174,9 +179,14 @@ export function validateOpen(input) {
   const dates = validateIndexes(input.dateIndexes);
   const scopedCarryInIndexes = validateIndexes(input.scopedCarryInIndexes);
   const sparseIndexes = validateSparseIndexes(input.sparseIndexes);
+  const lookupIndexes = validateIndexes(input.lookupIndexes);
+  const membershipIndexes = validateIndexes(input.membershipIndexes);
+  const sparseWindows = Object.values(sparseIndexes).filter((rule) => rule.window);
+  const sparseCarryInIndexes = Object.fromEntries(sparseWindows.map((rule) => [rule.window.carryIn, rule]));
   const carryInIndex = input.carryInIndex;
   const indexCount = Object.keys(indexes).length + Object.keys(dates).length
-    + Object.keys(scopedCarryInIndexes).length + Object.keys(sparseIndexes).length + (carryInIndex === undefined ? 0 : 1);
+    + Object.keys(scopedCarryInIndexes).length + Object.keys(sparseIndexes).length + Object.keys(lookupIndexes).length
+    + Object.keys(membershipIndexes).length + (carryInIndex === undefined ? 0 : 1);
   if (indexCount > MAX_INDEXES) throw storageError('unserializable');
   if (Object.keys(dates).length && (input.policy !== 'cache' || input.identity?.mpId !== HOST_DATA_MP_ID
     || Object.entries(dates).some(([name, fields]) => fields.length > 2 || new Set(fields).size !== fields.length
@@ -191,10 +201,24 @@ export function validateOpen(input) {
   if (Object.keys(sparseIndexes).length && (input.policy !== 'cache' || input.identity?.mpId !== HOST_DATA_MP_ID
     || Object.keys(sparseIndexes).some((name) => name === 'carryIn'
       || [indexes, dates, scopedCarryInIndexes].some((family) => Object.hasOwn(family, name))))) throw storageError('unserializable');
+  if (Object.keys(lookupIndexes).length && (input.policy !== 'cache' || input.identity?.mpId !== HOST_DATA_MP_ID
+    || Object.entries(lookupIndexes).some(([name, fields]) => new Set(fields).size !== fields.length || name === 'carryIn'
+      || [indexes, dates, scopedCarryInIndexes, sparseIndexes].some((family) => Object.hasOwn(family, name))))) throw storageError('unserializable');
+  if (Object.keys(membershipIndexes).length && (input.policy !== 'cache' || input.identity?.mpId !== HOST_DATA_MP_ID
+    || Object.keys(membershipIndexes).some((name) => name === 'carryIn'
+      || [indexes, dates, scopedCarryInIndexes, sparseIndexes, lookupIndexes].some((family) => Object.hasOwn(family, name))))) throw storageError('unserializable');
+  if (Object.keys(sparseCarryInIndexes).length !== sparseWindows.length
+    || Object.keys(sparseCarryInIndexes).some((name) => name === 'carryIn'
+      || [indexes, dates, scopedCarryInIndexes, sparseIndexes, lookupIndexes, membershipIndexes].some((family) => Object.hasOwn(family, name)))) {
+    throw storageError('unserializable');
+  }
   return { namespace: JSON.stringify([identityKey(input.identity), input.storeName]), owner: ownerKey(input.identity),
     indexes, dateIndexes: Object.fromEntries(Object.entries(dates).filter(([, fields]) => fields.length === 1)),
     compoundDateIndexes: Object.fromEntries(Object.entries(dates).filter(([, fields]) => fields.length === 2)),
-    carryInIndex: carryInIndex?.slice(), scopedCarryInIndexes, sparseIndexes, evict, domainMaxBytes: input.limits.domainMaxBytes ?? null };
+    carryInIndex: carryInIndex?.slice(), scopedCarryInIndexes, sparseIndexes, sparseCarryInIndexes,
+    lookupIndexes: Object.fromEntries(Object.entries(lookupIndexes).filter(([, fields]) => fields.length === 1)),
+    compoundLookupIndexes: Object.fromEntries(Object.entries(lookupIndexes).filter(([, fields]) => fields.length > 1)),
+    membershipIndexes, evict, domainMaxBytes: input.limits.domainMaxBytes ?? null };
 }
 export function validateRead(input) {
   if (!closed(input, ['handle', 'expectedEpoch'], ['keys', 'afterKey', 'limit', 'metadataOnly', 'includeAged', 'includeExpiry', 'wholeReadLimits'])

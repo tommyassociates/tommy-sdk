@@ -41,10 +41,21 @@ const INDEX = 'x';
 const DATE_INDEX = { kind: 'd', indexes: 'dateIndexes', revision: 'dateIndexRevision', build: 'dateIndexBuild', entries: 'dateIndex' };
 const COMPOUND_DATE_INDEX = { kind: 'q', indexes: 'compoundDateIndexes', revision: 'compoundDateIndexRevision', build: 'compoundDateIndexBuild', entries: 'compoundDateIndex' };
 const SPARSE_INDEX = { kind: 'p', indexes: 'sparseIndexes', revision: 'sparseIndexRevision', build: 'sparseIndexBuild', entries: 'sparseIndex' };
-const DERIVED_INDEXES = [DATE_INDEX, COMPOUND_DATE_INDEX, SPARSE_INDEX];
+const LOOKUP_INDEX = { kind: 'u', indexes: 'lookupIndexes', revision: 'lookupIndexRevision', build: 'lookupIndexBuild', entries: 'lookupIndex' };
+// An engine with only single-field lookups cannot advance the compound revision.
+const COMPOUND_LOOKUP_INDEX = { kind: 'v', indexes: 'compoundLookupIndexes', revision: 'compoundLookupIndexRevision', build: 'compoundLookupIndexBuild', entries: 'compoundLookupIndex' };
+const MEMBERSHIP_INDEX = { kind: 'w', indexes: 'membershipIndexes', revision: 'membershipIndexRevision', build: 'membershipIndexBuild', entries: 'membershipIndex' };
+const DERIVED_INDEXES = [DATE_INDEX, COMPOUND_DATE_INDEX, SPARSE_INDEX, LOOKUP_INDEX, COMPOUND_LOOKUP_INDEX, MEMBERSHIP_INDEX];
+const MEMBERSHIP_VALUES = 64;
+const MEMBERSHIP_BATCH = 32;
+const MEMBERSHIP_OVERFLOW_PAGE = 8;
+const UNINDEXED_MEMBERSHIP = indexValues([null]);
+const postingsOf = (encoded) => (encoded === undefined ? [] : Array.isArray(encoded) ? encoded : [encoded]);
+const membershipList = (value, path) => path.reduce((record, field) => record?.[field], value);
 const CARRY_IN = { kind: 'c', state: 'carryInIndex', entries: 'carryIn' };
 const SCOPED_CARRY_IN = { kind: 'j', state: 'scopedCarryInIndex', entries: 'scopedCarryIn' };
-const CARRY_INDEXES = [CARRY_IN, SCOPED_CARRY_IN];
+const SPARSE_CARRY_IN = { kind: 'h', state: 'sparseCarryInIndex', entries: 'sparseCarryIn' };
+const CARRY_INDEXES = [CARRY_IN, SCOPED_CARRY_IN, SPARSE_CARRY_IN];
 const LRU = 't';
 const DATE_BIAS = 1n << 53n;
 
@@ -76,8 +87,16 @@ function carryEntries(fields, value, id) {
 }
 
 const carryScopeKey = (index, subject) => `${index}:${subject}:`;
+const matchesSparseRule = (rule, value) => value[rule.emptyField] == null && rule.values.includes(value[rule.field]);
 function carryPostings(family, fields, value, id) {
   if (family === CARRY_IN) return carryEntries(fields, value, id);
+  if (family === SPARSE_CARRY_IN) {
+    return Object.entries(fields).flatMap(([index, rule]) => {
+      if (!matchesSparseRule(rule, value)) return [];
+      const scope = carryScopeKey(index, '');
+      return carryEntries([rule.window.start, rule.window.end], value, id).map((entry) => scope + entry);
+    });
+  }
   return Object.entries(fields).flatMap(([index, [field, start, end]]) => {
     const subject = dateSubject(value[field]);
     if (subject === null) return [];
@@ -211,8 +230,12 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
     }
     for (const family of DERIVED_INDEXES) {
       for (const [name, encoded] of Object.entries(metadata[family.entries] || {})) {
-        if (same(nextDerived[family.entries]?.[name], encoded)) continue;
-        await tx.delete('rows', rowKey(owner, namespace, generation, family.kind, indexEntry(name, encoded, metadata.id)));
+        const next = nextDerived[family.entries]?.[name];
+        if (same(next, encoded)) continue;
+        const kept = new Set(postingsOf(next));
+        for (const posting of postingsOf(encoded)) {
+          if (!kept.has(posting)) await tx.delete('rows', rowKey(owner, namespace, generation, family.kind, indexEntry(name, posting, metadata.id)));
+        }
       }
     }
     for (const family of CARRY_INDEXES) {
@@ -224,10 +247,41 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
     if (metadata.lru !== undefined) await tx.delete('rows', rowKey(owner, namespace, generation, LRU, metadata.lru));
   }
   function derivedEntries(family, indexes, value) {
+    if (family === MEMBERSHIP_INDEX) {
+      const entries = {};
+      for (const [name, path] of Object.entries(indexes)) {
+        const list = membershipList(value, path);
+        if (!list) continue;
+        if (!Array.isArray(list) || list.length > MEMBERSHIP_VALUES) {
+          entries[name] = [UNINDEXED_MEMBERSHIP];
+          continue;
+        }
+        if (!list.length) continue;
+        try { entries[name] = [...new Set(list.map((item) => indexValues([String(item)])))]; }
+        catch (_) { entries[name] = [UNINDEXED_MEMBERSHIP]; }
+      }
+      return entries;
+    }
     if (family === SPARSE_INDEX) {
-      return Object.fromEntries(Object.entries(indexes)
-        .filter(([, rule]) => value[rule.emptyField] == null && rule.values.includes(value[rule.field]))
-        .map(([name]) => [name, '']));
+      const entries = {};
+      for (const [name, rule] of Object.entries(indexes)) {
+        if (!matchesSparseRule(rule, value)) continue;
+        if (!rule.window) entries[name] = '';
+        else {
+          const start = Date.parse(value[rule.window.start]);
+          if (Number.isFinite(start)) entries[name] = indexValues([start]);
+        }
+      }
+      return entries;
+    }
+    if (family === LOOKUP_INDEX || family === COMPOUND_LOOKUP_INDEX) {
+      const postings = {};
+      for (const [name, fields] of Object.entries(indexes)) {
+        const parts = fields.map((field) => value[field]);
+        if (parts.some((part) => part == null)) continue;
+        try { postings[name] = indexValues(parts.map(String)); } catch (_) { /* Unqueryable ID. */ }
+      }
+      return postings;
     }
     const dates = {};
     for (const [name, fields] of Object.entries(indexes)) {
@@ -246,7 +300,10 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
     const [owner, namespace] = store.key;
     for (const [name, encoded] of Object.entries(dates)) {
       if (same(previousDates[name], encoded)) continue;
-      await tx.put('rows', { key: rowKey(owner, namespace, generation, family.kind, indexEntry(name, encoded, id)), target: id });
+      const prior = new Set(postingsOf(previousDates[name]));
+      for (const posting of postingsOf(encoded)) {
+        if (!prior.has(posting)) await tx.put('rows', { key: rowKey(owner, namespace, generation, family.kind, indexEntry(name, posting, id)), target: id });
+      }
     }
   }
   async function linkCarryIn(tx, store, generation, id, family, entries, previous = []) {
@@ -256,8 +313,9 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
     }
   }
   async function advanceCarryIn(tx, store, family, fields) {
-    if (store[family.state] && !same(store[family.state].fields, fields)) throw storageError('unavailable');
-    if (store[family.state]?.revision !== store.revision) {
+    const changed = store[family.state] && !same(store[family.state].fields, fields);
+    if (changed && family !== SPARSE_CARRY_IN) throw storageError('unavailable');
+    if (changed || store[family.state]?.revision !== store.revision) {
       store[family.state] = { fields, revision: store.revision, cursor: null, ready: false, clearing: true };
     }
     const index = store[family.state];
@@ -347,8 +405,9 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
         return false;
       }
     }
-    const page = await tx.scan('rows', prefix(owner, namespace, generation, META), { after: build.after, limit: SCAN + 1 });
-    const batch = page.slice(0, SCAN);
+    const limit = family === MEMBERSHIP_INDEX ? MEMBERSHIP_BATCH : SCAN;
+    const page = await tx.scan('rows', prefix(owner, namespace, generation, META), { after: build.after, limit: limit + 1 });
+    const batch = page.slice(0, limit);
     const bodies = await getMany(tx, 'rows', batch.map((row) => rowKey(owner, namespace, generation, BODY, row.id)));
     for (const [at, metadata] of batch.entries()) {
       if (typeof bodies[at]?.json !== 'string') throw storageError('read-failed');
@@ -359,7 +418,7 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
       await writer.tx.put('rows', metadata);
     }
     await writer.settle();
-    if (page.length > SCAN) {
+    if (page.length > limit) {
       build.after = batch.at(-1).id;
       await tx.put('stores', store);
       return false;
@@ -581,10 +640,10 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
     return Number.isSafeInteger(expiresAt) && expiresAt > now() ? { ...proof, expiresAt } : null;
   }
   async function readRows(tx, handle, store, metadata, {
-    limit, keyed, metadataOnly, cursorOf, includeAged = false, includeExpiry = false,
+    limit, keyed, metadataOnly, cursorOf, includeAged = false, includeExpiry = false, tailCursor = null,
   }) {
     const result = {
-      epoch: handle.epoch, storeRevision: store.revision, rows: [], nextKey: null,
+      epoch: handle.epoch, storeRevision: store.revision, rows: [], nextKey: tailCursor,
       ...(includeExpiry ? { expiresAt: Number.MAX_SAFE_INTEGER } : {}),
     };
     const ageLimit = includeAged || handle.options.policy === 'authored' ? null : handle.options.limits.maxAgeMs;
@@ -593,6 +652,7 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
     let scanned = 0;
     let lastScanned = null;
     let encodedBytes = bytes(result);
+    const tailBytes = tailCursor === null ? 4 : bytes(JSON.stringify(tailCursor));
     for (const row of metadata) {
       if (scanned >= limit) break;
       if (!row) { scanned += 1; continue; }
@@ -604,7 +664,7 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
       }
       const rowBytes = metadataOnly ? bytes({ key: row.id, value: null, revision: row.revision, bytes: row.bytes }) : row.wireBytes;
       if (!integer(rowBytes)) throw storageError('read-failed');
-      const continuationBytes = keyed ? 0 : bytes(JSON.stringify(cursorOf(row))) - 4;
+      const continuationBytes = keyed ? 0 : bytes(JSON.stringify(cursorOf(row))) - tailBytes;
       if (encodedBytes + rowBytes + (included.length ? 1 : 0) + Math.max(0, continuationBytes) > MAX_READ_BYTES) {
         if (keyed || !scanned) throw storageError('payload-capacity');
         break;
@@ -630,6 +690,40 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
       result.rows.push({ key: row.id, value, revision: row.revision, bytes: row.bytes });
     }
     return result;
+  }
+
+  async function overflowMembershipPage(tx, store, { index, afterKey, headPrefix, path, value }) {
+    if (afterKey != null && !afterKey.startsWith(headPrefix)) throw storageError('unserializable');
+    const [owner, namespace] = store.key;
+    const { generation } = store;
+    const range = prefix(owner, namespace, generation, MEMBERSHIP_INDEX.kind);
+    const bucket = indexEntry(index, UNINDEXED_MEMBERSHIP, '');
+    const after = afterKey == null ? bucket.slice(0, -1) : bucket + afterKey.slice(headPrefix.length);
+    const page = (await tx.scan('rows', range, { after, limit: MEMBERSHIP_OVERFLOW_PAGE + 1 }))
+      .filter((entry) => entry.key[4].startsWith(bucket));
+    if (!page.length) return { matches: [], through: null };
+    const metadata = await getMany(tx, 'rows', page.slice(0, MEMBERSHIP_OVERFLOW_PAGE)
+      .map(({ target }) => rowKey(owner, namespace, generation, META, target)));
+    const batch = [];
+    let bodyBytes = 0;
+    for (const row of metadata) {
+      if (!integer(row?.bytes)) throw storageError('read-failed');
+      bodyBytes += row.bytes;
+      if (bodyBytes > MAX_READ_BYTES) break;
+      batch.push(row);
+    }
+    if (!batch.length) throw storageError('payload-capacity');
+    const bodies = await getMany(tx, 'rows', batch.map(({ id }) => rowKey(owner, namespace, generation, BODY, id)));
+    const matches = [];
+    for (const [offset, { id }] of batch.entries()) {
+      if (typeof bodies[offset]?.json !== 'string') throw storageError('read-failed');
+      const list = membershipList(JSON.parse(bodies[offset].json), path);
+      if (!Array.isArray(list)) throw storageError('unavailable');
+      if (list.some((part) => String(part) === value)) matches.push({ key: [...range, headPrefix + id], target: id });
+    }
+    // Regular postings past this key wait until all preceding overflow rows have been checked.
+    const through = batch.length < page.length ? headPrefix + batch.at(-1).id : null;
+    return { matches, through };
   }
   async function principalStores(tx, selector) {
     const matchesSubject = retirementMatcher(selector);
@@ -743,6 +837,9 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
           if (Object.keys(identity.scopedCarryInIndexes).length) {
             store.scopedCarryInIndex = { fields: identity.scopedCarryInIndexes, revision: 0, cursor: null, ready: true };
           }
+          if (Object.keys(identity.sparseCarryInIndexes).length) {
+            store.sparseCarryInIndex = { fields: identity.sparseCarryInIndexes, revision: 0, cursor: null, ready: true };
+          }
         } else if (!migration) Object.assign(store, { domainMaxBytes: declared.domainMaxBytes, label, domain: declared.domain });
         if (!migration && extra && Object.keys(extra).length) await ensurePreservedIndexes(tx, store, extra);
         store.touchedAt = now();
@@ -790,15 +887,16 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
       try {
         const handle = getHandle(input.handle);
         const scopedCarry = Object.hasOwn(handle.scopedCarryInIndexes, input.index);
-        if (scopedCarry || (handle.carryInIndex && input.index === 'carryIn')) {
+        const sparseCarry = Object.hasOwn(handle.sparseCarryInIndexes, input.index);
+        if (scopedCarry || sparseCarry || (handle.carryInIndex && input.index === 'carryIn')) {
           const subject = scopedCarry && input.prefix?.length === 1 ? dateSubject(input.prefix[0]) : null;
           if (!Number.isSafeInteger(input.lower) || Math.abs(input.lower) > 8.64e15 || Object.hasOwn(input, 'equals')
             || Object.hasOwn(input, 'upper') || (scopedCarry ? subject === null : Object.hasOwn(input, 'prefix'))) {
             throw storageError('unserializable');
           }
-          const family = scopedCarry ? SCOPED_CARRY_IN : CARRY_IN;
-          const fields = scopedCarry ? handle.scopedCarryInIndexes : handle.carryInIndex;
-          const scope = scopedCarry ? carryScopeKey(input.index, subject) : '';
+          const family = sparseCarry ? SPARSE_CARRY_IN : scopedCarry ? SCOPED_CARRY_IN : CARRY_IN;
+          const fields = sparseCarry ? handle.sparseCarryInIndexes : scopedCarry ? handle.scopedCarryInIndexes : handle.carryInIndex;
+          const scope = sparseCarry ? carryScopeKey(input.index, '') : scopedCarry ? carryScopeKey(input.index, subject) : '';
           return await database.transaction('readwrite', async (tx) => {
             const store = await current(tx, handle, input.expectedEpoch);
             const result = await carryInPage(tx, handle, store, input, family, fields, scope);
@@ -811,25 +909,34 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
         return await database.transaction(derivedIndex || preserved ? 'readwrite' : 'readonly', async (transaction) => {
           let tx = transaction;
           const store = await current(tx, handle, input.expectedEpoch);
-          const fields = derivedIndex === SPARSE_INDEX ? [] : derivedIndex ? handle[derivedIndex.indexes][input.index] : (preserved ? storeIndexes(store) : store.indexes || {})[input.index];
+          const indexedFields = derivedIndex ? handle[derivedIndex.indexes][input.index] : (preserved ? storeIndexes(store) : store.indexes || {})[input.index];
+          const fields = derivedIndex === SPARSE_INDEX ? (indexedFields.window ? [indexedFields.window.start] : []) : indexedFields;
+          const membership = derivedIndex === MEMBERSHIP_INDEX;
+          const width = membership ? 1 : fields?.length;
           let head = input.equals || input.prefix || [];
           const bounded = Object.hasOwn(input, 'lower') || Object.hasOwn(input, 'upper');
-          if (!fields || head.length > fields.length || (input.equals && head.length !== fields.length)
-            || (bounded && head.length >= fields.length)) throw storageError('unserializable');
+          if (!fields || head.length > width || (input.equals && head.length !== width)
+            || (bounded && head.length >= width)) throw storageError('unserializable');
+          const exactLookup = membership || derivedIndex === LOOKUP_INDEX || derivedIndex === COMPOUND_LOOKUP_INDEX;
+          if (exactLookup) {
+            if (!input.equals || head.some((part) => !['string', 'number', 'boolean'].includes(typeof part)
+              || (typeof part === 'number' && !Number.isFinite(part)))) throw storageError('unserializable');
+            head = head.map(String);
+          }
           if (derivedIndex === COMPOUND_DATE_INDEX) {
             const subject = dateSubject(head[0]);
             if (subject === null) throw storageError('unserializable');
             head = [subject, ...head.slice(1)];
           }
           const dateHead = derivedIndex === COMPOUND_DATE_INDEX ? head.slice(1) : head;
-          if (derivedIndex && (!dateHead.every(Number.isFinite)
+          if (derivedIndex && !exactLookup && (!dateHead.every(Number.isFinite)
             || (Object.hasOwn(input, 'lower') && !Number.isFinite(input.lower))
             || (Object.hasOwn(input, 'upper') && !Number.isFinite(input.upper)))) throw storageError('unserializable');
           const base = `${input.index}\u0000`;
           const headEncoded = head.length ? indexValues(head) : null;
           // Include the separator so `s1` never matches `s12`.
           const headPrefix = headEncoded === null ? base
-            : `${base}${headEncoded}${head.length < fields.length ? '\u0001' : '\u0000'}`;
+            : `${base}${headEncoded}${head.length < width ? '\u0001' : '\u0000'}`;
           const lower = Object.hasOwn(input, 'lower') ? indexValues([input.lower]) : null;
           const upper = Object.hasOwn(input, 'upper') ? indexValues([input.upper]) : null;
           if (derivedIndex) {
@@ -843,6 +950,10 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
             await ensurePreservedIndexes(tx, store, store.preservedIndexes);
           }
           tx = projection.wrap(tx, store, handle.epoch);
+          const overflow = membership ? await overflowMembershipPage(tx, store, {
+            index: input.index, afterKey: input.afterKey, headPrefix, path: fields, value: head[0],
+          }) : null;
+          const through = overflow?.through ?? null;
           const start = lower === null ? headPrefix.slice(0, -1) : `${headPrefix}${lower}`;
           const within = (entry) => {
             if (!entry.startsWith(headPrefix)) return false;
@@ -856,13 +967,18 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
             after: input.afterKey ?? start, limit: input.limit + 1,
           });
           for (const entry of page) {
-            if (!within(entry.key[4])) break;
+            if (!within(entry.key[4]) || (through !== null && entry.key[4] > through)) break;
             entries.push(entry);
+          }
+          if (overflow?.matches.length) {
+            entries.push(...overflow.matches);
+            entries.sort((a, b) => (a.key[4] < b.key[4] ? -1 : a.key[4] > b.key[4] ? 1 : 0));
+            if (entries.length > input.limit + 1) entries.length = input.limit + 1;
           }
           const metadata = await getMany(tx, 'rows', entries.map((entry) => rowKey(handle.owner, handle.namespace, store.generation, META, entry.target)));
           const ordered = entries.map((entry, index) => metadata[index] && { ...metadata[index], cursor: entry.key[4] });
           const result = await readRows(tx, handle, store, ordered, { limit: input.limit, keyed: false, metadataOnly: false,
-            cursorOf: (row) => row.cursor, includeAged: input.includeAged === true });
+            cursorOf: (row) => row.cursor, includeAged: input.includeAged === true, tailCursor: through });
           if (handle.closed) throw storageError('retired');
           return result;
         });

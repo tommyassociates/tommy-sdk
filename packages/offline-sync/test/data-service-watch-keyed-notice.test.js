@@ -56,6 +56,42 @@ const ROWS = Array.from({ length: 5 }, (_, at) => ({ id: String(100 + at), user_
 const sortedKeys = (notice) => [...notice.keys].sort();
 
 describe.each([...DATABASES, ['memory', null]])('watching a collection (%s)', (_name, create) => {
+  it('reports committed exact absences separately from ordinary cache removals', async () => {
+    const { data } = open(create);
+    let answer = { rows: [], complete: false };
+    data.source('shifts', { fetch: async () => [], methods: {
+      byIds: {
+        params: { ids: { type: 'ids', max: 100 } }, batch: 'ids', field: 'id',
+        fetch: async () => answer,
+      },
+    } });
+    await data.ingest('shifts', ROWS);
+    const heard = [];
+    const off = data.watch('shifts', (notice) => {
+      if (notice?.confirmedAbsent) heard.push(notice.confirmedAbsent);
+    }, { confirmedAbsence: true });
+    const ordinary = [];
+    const offOrdinary = data.watch('shifts', (notice) => ordinary.push(notice));
+    const refresh = (id) => data.refresh({ collection: 'shifts', method: 'byIds', params: { ids: [id] } }, { fromNow: true });
+    try {
+      await refresh('101');
+      expect(heard).toEqual([]);
+      expect(await data.read('shifts', '101')).toMatchObject({ id: '101' });
+      await data.purge('shifts', { keys: ['102'] });
+      expect(heard).toEqual([]);
+      answer = { rows: [], complete: true };
+      await refresh('101');
+      expect(heard).toEqual([['101']]);
+      expect(await data.read('shifts', '101')).toBeNull();
+      await data.purge('shifts', { keys: ['103'], confirmed: true });
+      expect(heard).toEqual([['101'], ['103']]);
+      expect(ordinary.some(notice => notice?.confirmedAbsent)).toBe(false);
+    } finally {
+      off();
+      offOrdinary();
+    }
+  });
+
   it('names the keys this tab wrote', async () => {
     const { data } = open(create);
     const heard = [];
