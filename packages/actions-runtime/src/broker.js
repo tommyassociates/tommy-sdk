@@ -25,6 +25,8 @@ export const SCOPED_INVOKE_HOST_API = 17;
 const PARENT_RUN = Symbol('parentRun');
 // A confirm's dispatch: told when its request is sent, and given one attempt.
 const CONFIRM_SEND = Symbol('confirmSend');
+// The view a kept write was made in; a Symbol, so no MP can name one.
+const RESTORE_VIEW = Symbol('restoreView');
 
 const dayKey = (ts) => new Date(ts).toISOString().slice(0, 10);
 
@@ -1348,6 +1350,8 @@ export function createBroker({
         idempotencyKey: record.idempotencyKey,
         capabilityToken: envelope.capabilityToken?.token,
         txnId: envelope.txnId,
+        // Set by the runtime for a kept write: the host sends it in the view it was made in.
+        ...(envelope[RESTORE_VIEW] ? { queuedView: envelope[RESTORE_VIEW] } : {}),
       });
     }
     if (!handler) throw err('UnknownActivity', `activity '${envelope.activity}' has no registered handler`, { retryable: false });
@@ -1645,9 +1649,7 @@ export function createBroker({
     if (partition.length >= QUEUE_MAX_ENTRIES || partition.reduce((sum, row) => sum + row.bytes, 0) + bytes > QUEUE_MAX_BYTES) {
       throw err('Offline_QueueFull', `the queue for mp '${sourceMpId}' is full; '${envelope.activity}' was not sent`, { retryable: false });
     }
-    const owner = holder
-      ? Object.fromEntries(['tenantId', ...OWNER_FIELDS].filter((key) => known(holder[key])).map((key) => [key, holder[key]]))
-      : undefined;
+    const owner = ownerStamp(holder, envelope);
     let seqClaimed;
     try {
       seqClaimed = await queueStore.claim({
@@ -1830,6 +1832,28 @@ export function createBroker({
   const OWNER_FIELDS = ['person', 'accountType', 'accountId'];
   const known = (value) => value !== undefined && value !== null && value !== '';
 
+  // The location view a write was made in, kept with it so it goes out in that view later. It is
+  // not part of who owns the write: a write made viewing one location is still sent while viewing another.
+  function keptView(holder) {
+    if (!holder || holder.viewLocation === undefined) return undefined;
+    const view = { viewLocation: known(holder.viewLocation) ? String(holder.viewLocation) : null };
+    if (holder.viewSegment !== undefined) view.viewSegment = known(holder.viewSegment) ? String(holder.viewSegment) : null;
+    return view;
+  }
+  function savedView(value) {
+    if (!value || typeof value !== 'object' || value.viewLocation === undefined) return undefined;
+    return keptView(value);
+  }
+  // Who a kept write belongs to, and the view it goes out in.
+  function ownerStamp(holder, envelope) {
+    if (!holder) return undefined;
+    const view = envelope?.[RESTORE_VIEW] || keptView(holder);
+    return {
+      ...Object.fromEntries(['tenantId', ...OWNER_FIELDS].filter((key) => known(holder[key])).map((key) => [key, holder[key]])),
+      ...(view ? { view } : {}),
+    };
+  }
+
   function ownsQueuedRow(row, holder) {
     if (typeof queueOwner !== 'function') return true;
     if (!holder || !known(holder.tenantId)) return false;
@@ -1903,8 +1927,10 @@ export function createBroker({
     if (activityDef?.idempotency !== 'client_key' || !idempotencyKey || !outcomeScopeLive(scope)) return;
     const settled = state === 'succeeded' || state === 'refused';
     const open = state === 'queued' || state === 'unconfirmed';
+    const view = open ? envelope[RESTORE_VIEW] || keptView(currentQueueOwner()) : undefined;
     const request = open && restoresIdentity && confirmEligible(activityDef) && !argsHaveSecret(envelope.args) ? {
       sourceMpId: envelope.sourceMpId, activity: envelope.activity, args: envelope.args ?? {}, idempotencyKey,
+      ...(view ? { view } : {}),
     } : undefined;
     try {
       outcomes.record(scope.owner, envelope.activity, idempotencyKey, { state, rpcId: settled ? rpcId ?? null : null, refusal, request });
@@ -2008,9 +2034,7 @@ export function createBroker({
     if (partition.length >= QUEUE_MAX_ENTRIES || partitionBytes + bytes > QUEUE_MAX_BYTES) {
       throw err('Offline_QueueFull', `offline queue full for mp '${sourceMpId}' (${partition.length} entries)`, { retryable: false });
     }
-    const owner = holder
-      ? Object.fromEntries(['tenantId', ...OWNER_FIELDS].filter((key) => known(holder[key])).map((key) => [key, holder[key]]))
-      : undefined;
+    const owner = ownerStamp(holder, envelope);
     try {
       return await queueStore.push({ sourceMpId, envelope, bytes, owner, ...(held ? { held } : {}) });
     } catch (cause) {
@@ -2169,6 +2193,7 @@ export function createBroker({
             ? dispatchEmit(restored)
             : dispatchInvoke({
               ...restored, rpcDeadlineAt: undefined, restoreReplay: true, restoreDrain: true, restoreQueuedAt: row.queuedAt, idempotencyKey: envelope.idempotencyKey,
+              ...(savedView(row.owner?.view) ? { [RESTORE_VIEW]: savedView(row.owner.view) } : {}),
             })))
             .then((result) => ({ ok: true, result }))
             .catch((error) => ({ ok: false, error }))
@@ -2553,6 +2578,7 @@ export function createBroker({
             ...restored, args: request.args, activity: request.activity, sourceMpId: request.sourceMpId || sourceMpId,
             rpcDeadlineAt: undefined, restoreReplay: true, restoreDrain: undefined, idempotencyKey: request.idempotencyKey,
             [CONFIRM_SEND]: send,
+            ...(savedView(request.view) ? { [RESTORE_VIEW]: savedView(request.view) } : {}),
           });
         } catch (error) {
           if (error?.code === 'WriteNotConfirmable') {
