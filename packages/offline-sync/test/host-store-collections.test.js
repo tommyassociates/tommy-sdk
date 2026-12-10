@@ -65,6 +65,23 @@ async function setup(create) {
 }
 
 describe.each(DATABASES)('host store collections on %s', (_name, create) => {
+  it('lists each subject copy of a store with its subject, so Settings can tell view copies apart', async () => {
+    const { open, stores, database } = await setup(create);
+    testDatabases.push(database);
+    const view = (segment) => JSON.stringify(['location-view-v1', 'TeamMember:90', segment]);
+    const member = { ...identity({ accountType: 'TeamMember', accountId: '90', tenantId: 'team-3' }), subjectKey: view('member') };
+    const manager = { ...member, subjectKey: view('lm:41') };
+    await open({ storeName: 'workforce.members', who: member });
+    await open({ storeName: 'workforce.members', who: manager });
+    await open({ storeName: 'chats.rows' });
+    const listed = (await stores()).map(({ label, subjectKey }) => ({ label, subjectKey }));
+    expect(listed).toEqual(expect.arrayContaining([
+      { label: 'workforce.members', subjectKey: view('member') },
+      { label: 'workforce.members', subjectKey: view('lm:41') },
+      { label: 'chats.rows', subjectKey: null },
+    ]));
+  });
+
   it('maintains nested membership postings when a large assignment changes', async () => {
     const { open, database } = await setup(create);
     testDatabases.push(database);

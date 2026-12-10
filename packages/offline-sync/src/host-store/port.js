@@ -760,6 +760,7 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
     return {
       id: JSON.stringify(store.key), label, domain: labelDomain(label), policy: store.policy,
       accountType: identity.accountType, accountId: identity.accountId, tenantId: identity.tenantId,
+      subjectKey: identity.subjectKey ?? null,
       schemaVersion: store.schemaVersion, rowCount: store.rowCount, bytes: store.bytes,
       dirtyCount: store.dirtyCount ?? null, touchedAt: store.touchedAt ?? null, syncedAt: store.syncedAt ?? null,
       evict: store.evict || 'none', indexes: Object.keys(storeIndexes(store)), migrating: !!store.migration,
