@@ -338,6 +338,22 @@ function crossRefErrors(doc, lineCounter, data) {
     });
   });
 
+  // D75: a location-profile button and a kiosk hide-list route name a route id in this manifest.
+  const routeIds = new Set((data.contributions?.routes ?? []).map((route) => route?.id).filter(Boolean));
+  ['locationProfileButtons', 'kioskHidden'].forEach((key) => {
+    (data.contributions?.[key] ?? []).forEach((entry, index) => {
+      if (typeof entry?.route === 'string' && !routeIds.has(entry.route)) {
+        errors.push(
+          finalize(doc, lineCounter, {
+            path: ['contributions', key, index, 'route'],
+            rule: 'unresolved-route',
+            message: `contributions.${key} references route '${entry.route}', which is not a route id in this manifest's contributions.routes.`,
+          }, 4),
+        );
+      }
+    });
+  });
+
   return errors;
 }
 

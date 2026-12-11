@@ -173,3 +173,34 @@ panels:
     expect(r.errors[0].rule).toBe('unresolved-data-requirement');
   });
 });
+
+describe('cross-reference: D75 location-profile buttons and kiosk hide-list routes', () => {
+  const routes = `contributions:
+  routes:
+    - id: here
+      path: /mp/xref-probe/here/
+      name: Here
+`;
+
+  it('accepts entries naming a route id of this manifest, and a surface entry', () => {
+    const r = validateManifest(withBody(`${routes}  kioskHidden:
+    - { route: here }
+    - { surface: location_details }
+  locationProfileButtons:
+    - { id: here, label: { key: probe.here, fallback: Here }, route: here }`));
+    expect(r.errors ?? []).toEqual([]);
+    expect(r.ok).toBe(true);
+  });
+
+  it('flags a kiosk hide-list or button route that is not declared here', () => {
+    const r = validateManifest(withBody(`${routes}  kioskHidden:
+    - { route: elsewhere }
+  locationProfileButtons:
+    - { id: gone, label: { key: probe.gone, fallback: Gone }, route: missing }`));
+    expect(r.ok).toBe(false);
+    expect(r.errors.filter((e) => e.rule === 'unresolved-route').map((e) => e.path)).toEqual([
+      ['contributions', 'locationProfileButtons', 0, 'route'],
+      ['contributions', 'kioskHidden', 0, 'route'],
+    ]);
+  });
+});
