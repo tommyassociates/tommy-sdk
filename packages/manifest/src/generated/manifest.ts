@@ -161,12 +161,12 @@ else: true
 skip: true
 })
 /**
- * A host surface a panel/contribution can target. Extensible; new surfaces add enum values. team_member_details and client_details are host surfaces that MPs contribute panel 'tabs' into — Team Members and Clients are NOT Mini Programs. reports_home (scope 02a) is the Reports MP's home page — a subjectless host surface whose stored dashboard tabs mount like the detail surfaces.
+ * A host surface a panel/contribution can target. Extensible; new surfaces add enum values. team_member_details and client_details are host surfaces that MPs contribute panel 'tabs' into — Team Members and Clients are NOT Mini Programs. reports_home (scope 02a) is the Reports MP's home page — a subjectless host surface whose stored dashboard tabs mount like the detail surfaces. location_details (scope 16, D75) is a location's home page; its panels mount with the location as subject.
  *
  * This interface was referenced by `TommyMiniProgramManifest`'s JSON-Schema
  * via the `definition` "surface".
  */
-export type Surface = ("dashboard" | "team_member_details" | "client_details" | "reports_home" | "full_page")
+export type Surface = ("dashboard" | "team_member_details" | "client_details" | "reports_home" | "full_page" | "location_details")
 /**
  * MANIFEST-DRIVEN SETTINGS §2.2 — one setting. 'type' selects WHICH host control renders it and how the server type-checks the write; it is DATA for the renderer and adds no evaluator capability. Measured against the 53 hand-coded pages, ~92% of existing fields are expressible with this catalogue.
  *
@@ -1049,6 +1049,128 @@ slashCommands?: {
 command: string
 description: string
 }[]
+/**
+ * D75 (scope 16) — up to three buttons this MP adds to a location's home header. Each opens one of this manifest's contributions.routes with the location id.
+ *
+ * @maxItems 3
+ */
+locationProfileButtons?: []|[{
+id: string
+label: {
+key: string
+fallback: string
+[k: string]: unknown
+}
+icon?: string
+/**
+ * a route id in this manifest's contributions.routes
+ */
+route: string
+order?: number
+visibleWhen?: {
+feature?: string
+permission?: string
+roles?: string[]
+}
+}]|[{
+id: string
+label: {
+key: string
+fallback: string
+[k: string]: unknown
+}
+icon?: string
+/**
+ * a route id in this manifest's contributions.routes
+ */
+route: string
+order?: number
+visibleWhen?: {
+feature?: string
+permission?: string
+roles?: string[]
+}
+}, {
+id: string
+label: {
+key: string
+fallback: string
+[k: string]: unknown
+}
+icon?: string
+/**
+ * a route id in this manifest's contributions.routes
+ */
+route: string
+order?: number
+visibleWhen?: {
+feature?: string
+permission?: string
+roles?: string[]
+}
+}]|[{
+id: string
+label: {
+key: string
+fallback: string
+[k: string]: unknown
+}
+icon?: string
+/**
+ * a route id in this manifest's contributions.routes
+ */
+route: string
+order?: number
+visibleWhen?: {
+feature?: string
+permission?: string
+roles?: string[]
+}
+}, {
+id: string
+label: {
+key: string
+fallback: string
+[k: string]: unknown
+}
+icon?: string
+/**
+ * a route id in this manifest's contributions.routes
+ */
+route: string
+order?: number
+visibleWhen?: {
+feature?: string
+permission?: string
+roles?: string[]
+}
+}, {
+id: string
+label: {
+key: string
+fallback: string
+[k: string]: unknown
+}
+icon?: string
+/**
+ * a route id in this manifest's contributions.routes
+ */
+route: string
+order?: number
+visibleWhen?: {
+feature?: string
+permission?: string
+roles?: string[]
+}
+}]
+/**
+ * D75/D76 (scope 16) — routes or surfaces of this MP that a kiosk never shows; the host merges them with its own list.
+ */
+kioskHidden?: ({
+route: string
+} | {
+surface: Surface
+})[]
 /**
  * AUDIT RULING 2a (Mason, 2026-08-11) — CUSTOM audit-event types this MP may emit through `tommy.host.auditLog`. Audit logs are HOST-owned: system events stay host/server-side, the audit-log PANE is host-rendered (`tommy.ui.showAuditPane` — the MP supplies a subject + an anchor element and receives NO data), and an MP's only write path into the trail is emitting an event id DECLARED here. The host enforces the declaration at emit time — an undeclared id is a LOUD named denial, never a silent drop (the five-silent-drops lesson, ORCHESTRATOR 2026-08-11 §5) — and the host stamps actor/tenant/mpId itself, so an MP cannot forge provenance. `label.key` must exist in the MP's shipped locale bundle (checker rule M28).
  */
