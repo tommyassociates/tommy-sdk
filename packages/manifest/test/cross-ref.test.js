@@ -174,7 +174,7 @@ panels:
   });
 });
 
-describe('cross-reference: D75 location-profile buttons and kiosk hide-list routes', () => {
+describe('cross-reference: location-profile buttons and kiosk hide-list routes', () => {
   const routes = `contributions:
   routes:
     - id: here
@@ -199,8 +199,8 @@ describe('cross-reference: D75 location-profile buttons and kiosk hide-list rout
     - { id: gone, label: { key: probe.gone, fallback: Gone }, route: missing }`));
     expect(r.ok).toBe(false);
     expect(r.errors.filter((e) => e.rule === 'unresolved-route').map((e) => e.path)).toEqual([
-      ['contributions', 'locationProfileButtons', 0, 'route'],
-      ['contributions', 'kioskHidden', 0, 'route'],
+      'contributions.locationProfileButtons[0].route',
+      'contributions.kioskHidden[0].route',
     ]);
   });
 });
