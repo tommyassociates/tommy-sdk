@@ -338,7 +338,7 @@ function crossRefErrors(doc, lineCounter, data) {
     });
   });
 
-  // D75: a location-profile button and a kiosk hide-list route name a route id in this manifest.
+  // A location-profile button and a kiosk hide-list route name a route id in this manifest.
   const routeIds = new Set((data.contributions?.routes ?? []).map((route) => route?.id).filter(Boolean));
   ['locationProfileButtons', 'kioskHidden'].forEach((key) => {
     (data.contributions?.[key] ?? []).forEach((entry, index) => {
