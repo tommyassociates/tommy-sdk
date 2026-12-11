@@ -94,6 +94,6 @@
     "The re-sent body equals the recorded one byte for byte; the punch keeps its original client time (D7 bound 4, T0-8).",
     "clock_out is emitted once; a second restart finds emitted: true and does not emit.",
     "attendanceId in the emit payload is the idempotency key on every path, so a repeat derives the same subscriber key.",
-    "The timesheet row exists once (the server books it on the stop; upsert_timesheet merges)."
+    "The timesheet row exists once (the server books it on the stop)."
   ]
 }
