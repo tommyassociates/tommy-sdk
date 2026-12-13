@@ -1380,7 +1380,12 @@ export function createDataService({
     if (typeof event?.owner === 'string') return event.owner === changeOwner;
     // Unknown identities never grant coverage.
     if (event?.type !== 'purge' || typeof event.principal !== 'string') return false;
-    try { return JSON.stringify(JSON.parse(changeOwner).slice(0, 2)) === event.principal; } catch (_) { return false; }
+    try {
+      const own = JSON.parse(changeOwner);
+      if (JSON.stringify(own.slice(0, 2)) !== event.principal) return false;
+      // A retired subject is that subject's alone; the viewer's other subjects keep their coverage.
+      return !Object.hasOwn(event, 'subjectKey') || (own[4] ?? null) === event.subjectKey;
+    } catch (_) { return false; }
   };
   const matchesCollection = (event, name) => {
     const label = labelOf(name);

@@ -13,7 +13,11 @@ async function retired(selector) {
   const observed = observeHostStorePort({ retirePrincipal: async () => ({ ok: true }) }, feed);
   await observed.retirePrincipal(selector);
   feed.close();
-  return heard.map(({ type, principal, label }) => ({ type, principal, ...(label === undefined ? {} : { label }) }));
+  return heard.map(({
+    type, principal, label, subjectKey,
+  }) => ({
+    type, principal, ...(label === undefined ? {} : { label }), ...(subjectKey === undefined ? {} : { subjectKey }),
+  }));
 }
 
 describe('a principal retirement, as the change feed announces it', () => {
@@ -23,9 +27,9 @@ describe('a principal retirement, as the change feed announces it', () => {
     expect(retirementEvent(selector)).toEqual({ type: 'purge', principal: VIEWER, label: FRAGMENT_LABEL });
   });
 
-  it('announces a sign-out, and a client subject\'s namespace, as the whole viewer', async () => {
+  it('announces a sign-out as the whole viewer, and one subject\'s namespace as that subject', async () => {
     expect(await retired({ authorityOrigin: ORIGIN, viewerId: '31' })).toEqual([{ type: 'purge', principal: VIEWER }]);
     expect(await retired({ authorityOrigin: ORIGIN, viewerId: '31', subjectKey: 'client:9' }))
-      .toEqual([{ type: 'purge', principal: VIEWER }]);
+      .toEqual([{ type: 'purge', principal: VIEWER, subjectKey: 'client:9' }]);
   });
 });
