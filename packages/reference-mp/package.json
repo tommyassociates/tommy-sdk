@@ -22,7 +22,7 @@
     "@tommy/offline-sync": "workspace:*",
     "@tommy/panel-runtime": "workspace:*",
     "@tommy/sdk": "workspace:*",
-    "jsdom": "^30.0.1",
+    "jsdom": "^31.1.0",
     "vitest": "^4.1.11",
     "vue": "3.5.42"
   }
