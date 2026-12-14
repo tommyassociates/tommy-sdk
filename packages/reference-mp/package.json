@@ -24,6 +24,6 @@
     "@tommy/sdk": "workspace:*",
     "jsdom": "^30.0.1",
     "vitest": "^4.1.11",
-    "vue": "3.5.42"
+    "vue": "3.5.47"
   }
 }
