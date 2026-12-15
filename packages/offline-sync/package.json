@@ -23,6 +23,6 @@
   "devDependencies": {
     "@tommy/actions-runtime": "workspace:*",
     "@tommy/sdk": "workspace:*",
-    "vitest": "^4.1.11"
+    "vitest": "^5.1.2"
   }
 }
