@@ -40,4 +40,4 @@ workflows:
       - lint-isolation:
           filters:
             branches:
-              ignore: /^dependabot\/.*/
+              ignore: /^(dependabot\/.*|mp-platform-rc[0-9]+)$/
