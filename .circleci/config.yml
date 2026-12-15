@@ -31,7 +31,13 @@ jobs:
       - run:
           name: Shared-dependency version drift (blocking day 0)
           command: node scripts/check-shared-dep-versions.js
+      - run:
+          name: Package tests
+          command: yarn test:packages
 workflows:
   test:
     jobs:
-      - lint-isolation
+      - lint-isolation:
+          filters:
+            branches:
+              ignore: /^dependabot\/.*/
