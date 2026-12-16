@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Only a proven missing feature branch may use the RC fallback. Auth and
-# transport failures stay fatal, and no remote default branch is ever cloned.
+# Only a proven missing feature branch may use the master fallback. Auth and
+# transport failures stay fatal, and nothing is cloned without naming its branch.
 
 if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
   echo "usage: $0 <repository> <destination> [sparse-directory]" >&2
@@ -12,7 +12,7 @@ fi
 repository="$1"
 destination="$2"
 requested_branch="${CIRCLE_BRANCH:-}"
-fallback_branch="${CI_SIBLING_FALLBACK_BRANCH:-mp-platform-rc8}"
+fallback_branch="${CI_SIBLING_FALLBACK_BRANCH:-master}"
 
 # A fresh CircleCI executor may check out over HTTPS and have no SSH host keys.
 # Pin GitHub's published key and fail promptly instead of waiting for a prompt.

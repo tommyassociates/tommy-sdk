@@ -44,19 +44,19 @@ test('checks out the same-named sibling branch when it exists', () => {
 });
 
 test('falls back to the release branch only once the branch is proven missing', () => {
-  const result = checkout({ exists: { 'mp-platform-rc8': 0 } });
+  const result = checkout({ exists: { 'master': 0 } });
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.branch, 'mp-platform-rc8');
+  assert.equal(result.branch, 'master');
 });
 
 test('honours CI_SIBLING_FALLBACK_BRANCH', () => {
-  const result = checkout({ exists: { 'mp-platform-rc8': 0 }, fallback: 'mp-platform-rc8' });
-  assert.equal(result.branch, 'mp-platform-rc8');
+  const result = checkout({ exists: { 'master': 0 }, fallback: 'master' });
+  assert.equal(result.branch, 'master');
 });
 
 for (const code of [1, 128]) {
   test(`stops on an auth or transport failure (git exit ${code}) without a checkout`, () => {
-    const result = checkout({ exists: { 'feature/repair': code, 'mp-platform-rc8': 0 } });
+    const result = checkout({ exists: { 'feature/repair': code, 'master': 0 } });
     assert.notEqual(result.status, 0);
     assert.equal(result.branch, null);
   });
