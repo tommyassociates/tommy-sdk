@@ -1326,6 +1326,7 @@ export function createHostStoreChangeFeed({
 export function retirementEvent(selector) {
   const principal = JSON.stringify([selector.authorityOrigin, selector.viewerId]);
   if (Object.hasOwn(selector, 'cacheSession')) return { type: 'purge', principal, label: FRAGMENT_LABEL };
+  if (Object.hasOwn(selector, 'subjectKey')) return { type: 'purge', principal, subjectKey: selector.subjectKey };
   return { type: 'purge', principal };
 }
 

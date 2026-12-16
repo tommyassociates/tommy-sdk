@@ -1454,6 +1454,102 @@
             }
           }
         },
+        "locationProfileButtons": {
+          "description": "D75 (scope 16) \u2014 up to three buttons this MP adds to a location's home header. Each opens one of this manifest's contributions.routes with the location id.",
+          "type": "array",
+          "maxItems": 3,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "label",
+              "route"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9-]*$"
+              },
+              "label": {
+                "type": "object",
+                "required": [
+                  "key",
+                  "fallback"
+                ],
+                "properties": {
+                  "key": {
+                    "type": "string"
+                  },
+                  "fallback": {
+                    "type": "string",
+                    "maxLength": 24
+                  }
+                }
+              },
+              "icon": {
+                "type": "string"
+              },
+              "route": {
+                "type": "string",
+                "description": "a route id in this manifest's contributions.routes"
+              },
+              "order": {
+                "type": "integer"
+              },
+              "visibleWhen": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "feature": {
+                    "type": "string"
+                  },
+                  "permission": {
+                    "type": "string"
+                  },
+                  "roles": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "kioskHidden": {
+          "description": "D75/D76 (scope 16) \u2014 routes or surfaces of this MP that a kiosk never shows; the host merges them with its own list.",
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "route"
+                ],
+                "properties": {
+                  "route": {
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "surface"
+                ],
+                "properties": {
+                  "surface": {
+                    "$ref": "#/$defs/surface"
+                  }
+                }
+              }
+            ]
+          }
+        },
         "auditEvents": {
           "description": "AUDIT RULING 2a (Mason, 2026-08-11) \u2014 CUSTOM audit-event types this MP may emit through `tommy.host.auditLog`. Audit logs are HOST-owned: system events stay host/server-side, the audit-log PANE is host-rendered (`tommy.ui.showAuditPane` \u2014 the MP supplies a subject + an anchor element and receives NO data), and an MP's only write path into the trail is emitting an event id DECLARED here. The host enforces the declaration at emit time \u2014 an undeclared id is a LOUD named denial, never a silent drop (the five-silent-drops lesson, ORCHESTRATOR 2026-08-11 \u00a75) \u2014 and the host stamps actor/tenant/mpId itself, so an MP cannot forge provenance. `label.key` must exist in the MP's shipped locale bundle (checker rule M28).",
           "type": "array",
@@ -1850,14 +1946,15 @@
       ]
     },
     "surface": {
-      "description": "A host surface a panel/contribution can target. Extensible; new surfaces add enum values. team_member_details and client_details are host surfaces that MPs contribute panel 'tabs' into \u2014 Team Members and Clients are NOT Mini Programs. reports_home (scope 02a) is the Reports MP's home page \u2014 a subjectless host surface whose stored dashboard tabs mount like the detail surfaces.",
+      "description": "A host surface a panel/contribution can target. Extensible; new surfaces add enum values. team_member_details and client_details are host surfaces that MPs contribute panel 'tabs' into \u2014 Team Members and Clients are NOT Mini Programs. reports_home (scope 02a) is the Reports MP's home page \u2014 a subjectless host surface whose stored dashboard tabs mount like the detail surfaces. location_details (scope 16, D75) is a location's home page; its panels mount with the location as subject.",
       "type": "string",
       "enum": [
         "dashboard",
         "team_member_details",
         "client_details",
         "reports_home",
-        "full_page"
+        "full_page",
+        "location_details"
       ]
     },
     "namedContribution": {
