@@ -18,6 +18,11 @@ export default {
     "category"
   ],
   "properties": {
+    "minHostApi": {
+      "description": "Minimum host API level required by this Mini Program.",
+      "type": "integer",
+      "minimum": 1
+    },
     "subjectCapabilities": {
       "type": "object",
       "additionalProperties": false,
@@ -377,6 +382,11 @@ export default {
             "description": "If true, the invocation can be queued offline and replayed on reconnect.",
             "type": "boolean"
           },
+          "durable": {
+            "description": "Keep a queued client-key server write until successful replay, including attached files.",
+            "type": "boolean",
+            "default": false
+          },
           "keepRefused": {
             "description": "A queued write of this activity that the server refuses when it is replayed is kept (with its idempotency key and the refusal) and shown to the person, instead of being dropped from the queue. Requires `offlineReplayable: true`: only a queued write is refused later. Host API level 20; inert on older hosts.",
             "type": "boolean",
@@ -588,6 +598,17 @@ export default {
               }
             },
             "$comment": "Attached files are uploaded before the write is sent and the write replays under the caller's own key, so only a queued client-key server write can carry them."
+          },
+          {
+            "if": { "required": ["durable"], "properties": { "durable": { "const": true } } },
+            "then": {
+              "required": ["idempotency", "offlineReplayable", "sideEffect"],
+              "properties": {
+                "idempotency": { "const": "client_key" },
+                "offlineReplayable": { "const": true },
+                "sideEffect": { "const": "server_write" }
+              }
+            }
           }
         ]
       }
