@@ -630,6 +630,9 @@ export interface UiApi {
   pick(opts: PickOptions): Promise<PickerResult>;
   pickTeamMember(opts?: PickerOptions): Promise<EntityRef | null>;
   pickTeamMembers(opts?: PickerOptions): Promise<PickerResult>;
+  pickAsset?(opts?: { categoryId?: number; from?: string; to?: string; draft?: boolean }): Promise<{
+    id: number; label: string; reservableId: number; state: 'free' | 'booked' | 'available';
+  } | null>;
   pickLocation(opts?: PickerOptions): Promise<EntityRef | null>;
   pickLocations(opts?: PickerOptions): Promise<PickerResult>;
   pickRole(opts?: PickerOptions): Promise<EntityRef | null>;
