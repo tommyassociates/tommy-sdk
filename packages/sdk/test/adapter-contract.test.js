@@ -4,6 +4,23 @@ import { createBroker, createFakeIssuer } from '@tommy/actions-runtime';
 
 const TENANT = 'team-4401';
 
+it('tracks host language per instance without changing frozen identity or the original adapter contract', () => {
+  const init = { locale: 'en-US', tenant: { tenantId: TENANT }, mpId: 'time-clock' };
+  const locales = { 'en-US': { title: 'Open shifts' } };
+  let view = { locale: init.locale, table: locales[init.locale] };
+  const mounted = buildSdk({ init, adapter: {}, locales, readLocale: () => view });
+  const separate = buildSdk({ init, adapter: {}, locales });
+  const translate = mounted.t;
+  expect(translate('title')).toBe('Open shifts');
+  view = { locale: 'th-TH', table: { title: 'กะว่าง {{count}}' } };
+  expect(translate('title', '', { count: 2 })).toBe('กะว่าง 2');
+  expect(mounted.init.locale).toBe('th-TH');
+  expect(Object.isFrozen(mounted.init)).toBe(true);
+  expect(mounted.init.tenant.tenantId).toBe(TENANT);
+  expect(separate.t('title')).toBe('Open shifts');
+  expect(separate.init.locale).toBe('en-US');
+});
+
 const timeClockManifest = {
   id: 'time-clock',
   version: '1.0.0',
