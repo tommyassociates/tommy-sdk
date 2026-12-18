@@ -27,7 +27,7 @@ function stubNamespace(name) {
   return guard({}, name);
 }
 
-export function buildSdk({ adapter, init, data, panels, locales, logSink, namespaces } = {}) {
+export function buildSdk({ adapter, init, data, panels, locales, readLocale, logSink, namespaces } = {}) {
   if (!adapter) throw new Error('buildSdk: adapter required');
   if (!init) throw new Error('buildSdk: init required');
 
@@ -44,13 +44,18 @@ export function buildSdk({ adapter, init, data, panels, locales, logSink, namesp
     } catch (_) { /* logging must never throw */ }
   };
 
+  const snapshot = { ...init };
+  if (readLocale) {
+    // Only presentation follows the host. Authority and identity stay frozen.
+    Object.defineProperty(snapshot, 'locale', { enumerable: true, get: () => readLocale().locale });
+  }
   const sdk = {
-    init: Object.freeze({ ...init }),
+    init: Object.freeze(snapshot),
     actions: guard(actions, 'actions'),
     data: data ? guard(data, 'data') : stubNamespace('data'),
     panels: panels ? guard(panels, 'panels') : stubNamespace('panels'),
     log,
-    t: createT({ locales, locale: init.locale }),
+    t: createT({ locales, locale: init.locale, readLocale }),
     teardown: () => adapter.teardown(),
   };
   for (const name of STUB_NAMESPACES) sdk[name] = stubNamespace(name);
