@@ -11,6 +11,8 @@ export const DEFAULT_THROTTLE_PROFILE = Object.freeze({
 // A read that finds the bucket empty takes the next token and waits for it, up to this.
 export const QUERY_RATE_WAIT_MAX_MS = 2000;
 
+export const DURABLE_MAX_ENTRIES = 2000;
+export const DURABLE_MAX_BYTES = 20 * 1024 * 1024;
 export const QUEUE_MAX_ENTRIES = 500;
 export const QUEUE_MAX_BYTES = 5 * 1024 * 1024;
 // A queued row older than this is never sent.
