@@ -1,3 +1,4 @@
+import { queueCapacity } from './queue-capacity.js';
 // Enforcement lives here, never in SDK code; the SDK validates for developer experience only.
 import { TommyError, isTommyError, buildSdk, DEFAULT_RPC_TIMEOUT_MS } from '@tommy/sdk';
 import Ajv from 'ajv';
@@ -149,6 +150,7 @@ function canonicalJson(value) {
 }
 
 export function createBroker({
+  hostApiLevel = 0,
   capabilityService,
   recordBackend,
   serverInvoke,
@@ -1645,8 +1647,7 @@ export function createBroker({
     }
     const bytes = utf16Units(JSON.stringify(envelope.args || {}));
     const holder = currentQueueOwner();
-    const partition = ownQueuedRows().filter((row) => row.sourceMpId === sourceMpId);
-    if (partition.length >= QUEUE_MAX_ENTRIES || partition.reduce((sum, row) => sum + row.bytes, 0) + bytes > QUEUE_MAX_BYTES) {
+    if (queueCapacity(ownQueuedRows(), { sourceMpId, bytes }).full) {
       throw err('Offline_QueueFull', `the queue for mp '${sourceMpId}' is full; '${envelope.activity}' was not sent`, { retryable: false });
     }
     const owner = ownerStamp(holder, envelope);
@@ -2025,18 +2026,27 @@ export function createBroker({
     return run.runId;
   }
 
+  function durableWrite(sourceMpId, envelope) {
+    if (hostApiLevel < 25 || !envelope.activity) return false;
+    const [target, activity] = splitQualified(envelope.activity);
+    const entry = mps.get(target);
+    return target === sourceMpId && entry?.firstParty === true && entry.manifest.activities?.[activity]?.durable === true;
+  }
+
   async function enqueueOffline(sourceMpId, envelope, { held = false } = {}) {
-    const bytes = utf16Units(JSON.stringify(envelope.args || envelope.payload || {}));
+    const durable = durableWrite(sourceMpId, envelope);
+    const serialized = JSON.stringify(envelope.args || envelope.payload || {});
+    const bytes = durable ? new TextEncoder().encode(serialized).byteLength : utf16Units(serialized);
     const holder = currentQueueOwner();
     await queueStore.ready?.();
-    const partition = ownQueuedRows().filter((row) => row.sourceMpId === sourceMpId);
-    const partitionBytes = partition.reduce((sum, row) => sum + row.bytes, 0);
-    if (partition.length >= QUEUE_MAX_ENTRIES || partitionBytes + bytes > QUEUE_MAX_BYTES) {
-      throw err('Offline_QueueFull', `offline queue full for mp '${sourceMpId}' (${partition.length} entries)`, { retryable: false });
-    }
     const owner = ownerStamp(holder, envelope);
+    const capacity = queueCapacity(ownQueuedRows(), { sourceMpId, envelope, bytes, owner, durable });
+    if (capacity.full) {
+      if (durable) throw err('Offline_QueueFull', 'Connect to save more equipment changes', { retryable: false });
+      throw err('Offline_QueueFull', `offline queue full for mp '${sourceMpId}' (${capacity.entries} entries)`, { retryable: false });
+    }
     try {
-      return await queueStore.push({ sourceMpId, envelope, bytes, owner, ...(held ? { held } : {}) });
+      return await queueStore.push({ sourceMpId, envelope, bytes, owner, ...(durable ? { durable } : {}), ...(held ? { held } : {}) });
     } catch (cause) {
       if (cause?.name !== 'QueueNotKept') throw cause;
       throw err('Offline_QueueFull', `offline queue for mp '${sourceMpId}' could not be kept on this device`, { retryable: false, cause });
@@ -2148,7 +2158,7 @@ export function createBroker({
     for (const [, rows] of bySource) {
       rows.sort((a, b) => a.seq - b.seq);
       for (const row of rows) {
-        if (typeof row.subject === 'string' || row.refused || discardingRows.has(row.id)) continue;
+        if ((!row.durable && typeof row.subject === 'string') || row.refused || discardingRows.has(row.id)) continue;
         if (queueStore.isHeld?.(row)) break;
         if (!queueStore.all().some((queued) => queued.seq === row.seq)) { unsettled.delete(row.id); continue; }
         const envelope = row.envelope;
@@ -2158,7 +2168,7 @@ export function createBroker({
         if (refusedBefore) {
           outcome = refusedBefore;
         } else {
-          const aged = now() - row.queuedAt >= QUEUE_TTL_MS;
+          const aged = !row.durable && now() - row.queuedAt >= QUEUE_TTL_MS;
           const files = aged ? carriesFiles(row) : false;
           // An aged row stays queued until its Mini Program registers and a later drain can tell whether it carries files.
           if (files === null) {
@@ -2201,7 +2211,7 @@ export function createBroker({
           results.push(outcome);
         }
         // Later rows of the same MP stay queued too: a clock-out never goes before its clock-in.
-        if (!outcome.ok && !refusedForGood(outcome.error)) {
+        if (!outcome.ok && (row.durable || !refusedForGood(outcome.error))) {
           await queueStore.noteAttempt?.(row.seq);
           const throttle = throttleOf(outcome.error);
           if (neverReachedServer(outcome.error)) noteResendFailure(envelope?.idempotencyKey);
@@ -2438,6 +2448,10 @@ export function createBroker({
         bytesBySource[row.sourceMpId] = (bytesBySource[row.sourceMpId] || 0) + (row.bytes || 0);
       }
       return {
+        ...(rows.some((row) => row.durable) ? {
+          durable: queueCapacity(rows, { durable: true, owner: currentQueueOwner() || rows.find((row) => row.durable).owner,
+            envelope: rows.find((row) => row.durable).envelope })
+        } : {}),
         total: rows.length,
         bySource,
         bytesBySource,
@@ -2633,7 +2647,7 @@ export function createBroker({
         await outcomes.ready();
         if (typeof id !== 'string' || !id || retired) return answer(false);
         const row = ownQueuedRows().find((queued) => queued.id === id && queued.sourceMpId === sourceMpId);
-        if (!row || !row.envelope?.activity || typeof row.subject === 'string') return answer(false);
+        if (!row || row.durable || !row.envelope?.activity || typeof row.subject === 'string') return answer(false);
         const key = row.envelope.idempotencyKey;
         const request = { sourceMpId: row.sourceMpId, activity: row.envelope.activity, idempotencyKey: key };
         // A write whose send native holds is discarded by claiming it, cancelling the transfer, then removing it; only the claim lets a held row go.

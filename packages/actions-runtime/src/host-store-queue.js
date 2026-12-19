@@ -1,5 +1,6 @@
+import { queueCapacity } from './queue-capacity.js';
 import { createQueueChanges } from './queue-changes.js';
-import { QUEUE_MAX_ENTRIES, QUEUE_MAX_BYTES, QUEUE_TTL_MS } from './constants.js';
+import { QUEUE_TTL_MS } from './constants.js';
 
 const HELD = new Set();
 let ids = 0;
@@ -73,7 +74,7 @@ export function createHostStoreQueue({ backend, now = Date.now, ttlMs = QUEUE_TT
     let count;
     do {
       count = await change((found) => {
-        const stale = !loaded ? found.filter((row) => now() - row.queuedAt >= ttlMs).slice(0, 100) : [];
+        const stale = !loaded ? found.filter((row) => !row.durable && now() - row.queuedAt >= ttlMs).slice(0, 100) : [];
         const dropped = new Set(stale.map((row) => row.id));
         return { rows: found.filter((row) => !dropped.has(row.id)),
           changes: stale.map((row) => ({ op: 'delete', key: row.id })), result: stale.length };
@@ -86,18 +87,18 @@ export function createHostStoreQueue({ backend, now = Date.now, ttlMs = QUEUE_TT
     const id = imported ? input.id : `${now().toString(36)}-${Math.random().toString(36).slice(2, 10)}-${++ids}`;
     try {
       if (!loaded) await restore();
-      if (imported && now() - input.queuedAt >= ttlMs) { expired += 1; return null; }
+      if (imported && !input.durable && now() - input.queuedAt >= ttlMs) { expired += 1; return null; }
       const assigned = await change((found) => {
         const existing = found.find((row) => row.id === id);
         if (existing) return { rows: found, changes: [], result: existing.seq };
-        if (typeof input.subject === 'string' && found.some((row) => row.subject === input.subject
+        if (!input.durable && typeof input.subject === 'string' && found.some((row) => !row.durable && row.subject === input.subject
           && row.sourceMpId === input.sourceMpId && row.envelope?.activity === input.envelope?.activity)) {
           return { rows: found, changes: [], result: null };
         }
-        const partition = found.filter((row) => row.sourceMpId === input.sourceMpId);
-        if (partition.length >= QUEUE_MAX_ENTRIES || partition.reduce((sum, row) => sum + (row.bytes || 0), 0) + input.bytes > QUEUE_MAX_BYTES) throw notKept();
+        if (queueCapacity(found, input).full) throw notKept();
         const next = Math.max(seq, ...found.map((row) => row.seq), 0) + 1;
         const row = { id, seq: next, sourceMpId: input.sourceMpId, envelope: envelopeOf(input.envelope), bytes: input.bytes,
+          ...(input.durable === true ? { durable: true } : {}),
           queuedAt: imported ? input.queuedAt : now(), ...(input.owner ? { owner: copy(input.owner) } : {}),
           ...(imported && input.attempts ? { attempts: input.attempts } : {}),
           ...(typeof input.subject === 'string' ? { subject: input.subject } : {}),

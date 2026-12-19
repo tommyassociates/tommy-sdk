@@ -25,6 +25,13 @@ function describeSemantic(err) {
     };
   }
   if (err.schemaPath.includes('/activities/')) {
+    if (/\/activities\/additionalProperties\/allOf\/7\//.test(err.schemaPath)) {
+      return {
+        path,
+        rule: 'durable-requires-queued-client-key',
+        message: `activity '${name}' needs a replayable server write with a client key for durable delivery.`,
+      };
+    }
     // Name the two allOf branches apart, or a naturalKeyField misuse sends the author to the wrong field.
     if (/\/activities\/additionalProperties\/allOf\/6\//.test(err.schemaPath)) {
       return {

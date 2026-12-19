@@ -1,3 +1,4 @@
+import { queueCapacity } from './queue-capacity.js';
 import { createQueueChanges } from './queue-changes.js';
 import { QUEUE_TTL_MS } from './constants.js';
 
@@ -82,7 +83,7 @@ export function createDurableQueue({
     const parsed = parse(raw);
     if (!parsed) return;
     const t = now();
-    const kept = parsed.rows.filter((row) => wellFormed(row) && t - row.queuedAt < ttlMs);
+    const kept = parsed.rows.filter((row) => wellFormed(row) && (row.durable === true || t - row.queuedAt < ttlMs));
     expired = parsed.rows.length - kept.length;
     rows = kept;
     seq = typeof parsed.seq === 'number' ? parsed.seq : kept.length;
@@ -108,15 +109,18 @@ export function createDurableQueue({
       return rows;
     },
 
-    push({ sourceMpId, envelope, bytes, owner, held: holding = false, subject }) {
+    push({ sourceMpId, envelope, bytes, owner, held: holding = false, subject, durable = false }) {
       refresh();
       // Rows of other accounts never block this one.
-      if (typeof subject === 'string' && rows.some((row) => row.subject === subject
+      if (durable && queueCapacity(rows, { durable, envelope, owner, bytes }).full) {
+        throw Object.assign(new Error('Connect to save more equipment changes'), { name: 'QueueNotKept' });
+      }
+      if (!durable && typeof subject === 'string' && rows.some((row) => !row.durable && row.subject === subject
         && row.sourceMpId === sourceMpId && row.envelope?.activity === envelope?.activity && sameOwner(row.owner, owner))) return null;
       seq += 1;
       const id = newRowId();
       rows.push({
-        sourceMpId, envelope, bytes, seq, id, queuedAt: now(), ...(owner ? { owner } : {}), ...(typeof subject === 'string' ? { subject } : {}),
+        sourceMpId, envelope, bytes, seq, id, queuedAt: now(), ...(durable === true ? { durable: true } : {}), ...(owner ? { owner } : {}), ...(typeof subject === 'string' ? { subject } : {}),
       });
       if (!persist()) {
         rows.pop();

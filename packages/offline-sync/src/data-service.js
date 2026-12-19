@@ -1383,7 +1383,7 @@ export function createDataService({
     try {
       const own = JSON.parse(changeOwner);
       if (JSON.stringify(own.slice(0, 2)) !== event.principal) return false;
-      // A retired subject is that subject's alone; the viewer's other subjects keep their coverage.
+      // A subject-specific purge preserves coverage for the viewer’s other subjects.
       return !Object.hasOwn(event, 'subjectKey') || (own[4] ?? null) === event.subjectKey;
     } catch (_) { return false; }
   };
