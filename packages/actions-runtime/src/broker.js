@@ -102,7 +102,9 @@ function argsHaveSecret(value, depth = 0) {
 
 const RESTORE_CONTEXT_ALWAYS = new Set(['team.update_member']);
 // Only on a durable-queue drain: the server reads restoreContext as 'this write waited' and honours its captured time.
-const RESTORE_CONTEXT_ON_DRAIN = new Set(['time-clock.record_attendance', 'time-clock.record_booking_clock']);
+const RESTORE_CONTEXT_ON_DRAIN = new Set([
+  'time-clock.record_attendance', 'time-clock.record_booking_clock', 'assets.custody_event', 'assets.fault_report',
+]);
 const wantsRestoreContext = (envelope) => RESTORE_CONTEXT_ALWAYS.has(envelope.activity)
   || (RESTORE_CONTEXT_ON_DRAIN.has(envelope.activity) && envelope.restoreDrain === true);
 const wantsQueuedAt = (envelope) => RESTORE_CONTEXT_ON_DRAIN.has(envelope.activity) && envelope.restoreDrain === true;
