@@ -1,3 +1,4 @@
+import { queueCapacity } from './queue-capacity.js';
 // Enforcement lives here, never in SDK code; the SDK validates for developer experience only.
 import { TommyError, isTommyError, buildSdk, DEFAULT_RPC_TIMEOUT_MS } from '@tommy/sdk';
 import Ajv from 'ajv';
@@ -99,9 +100,15 @@ function argsHaveSecret(value, depth = 0) {
   return Object.entries(value).some(([name, item]) => SECRET_INPUT_NAMES.has(String(name).toLowerCase()) || argsHaveSecret(item, depth + 1));
 }
 
+// A shared tablet keeps its ticket and inspection answers only in the private
+// queue envelope. The next user can see delivery state, never the previous input.
+const kioskCustody = 'time-clock.equipment_custody';
+const publicArgs = envelope => envelope.activity === kioskCustody ? {} : envelope.args;
 const RESTORE_CONTEXT_ALWAYS = new Set(['team.update_member']);
 // Only on a durable-queue drain: the server reads restoreContext as 'this write waited' and honours its captured time.
-const RESTORE_CONTEXT_ON_DRAIN = new Set(['time-clock.record_attendance', 'time-clock.record_booking_clock']);
+const RESTORE_CONTEXT_ON_DRAIN = new Set([
+  'time-clock.record_attendance', 'time-clock.record_booking_clock', kioskCustody, 'assets.custody_event', 'assets.fault_report',
+]);
 const wantsRestoreContext = (envelope) => RESTORE_CONTEXT_ALWAYS.has(envelope.activity)
   || (RESTORE_CONTEXT_ON_DRAIN.has(envelope.activity) && envelope.restoreDrain === true);
 const wantsQueuedAt = (envelope) => RESTORE_CONTEXT_ON_DRAIN.has(envelope.activity) && envelope.restoreDrain === true;
@@ -149,6 +156,7 @@ function canonicalJson(value) {
 }
 
 export function createBroker({
+  hostApiLevel = 0,
   capabilityService,
   recordBackend,
   serverInvoke,
@@ -1493,7 +1501,7 @@ export function createBroker({
           targetMpId: ownerMpId,
           tenantId,
           capabilityTokenId: identity.tokenId,
-          args: envelope.args,
+          args: publicArgs(envelope),
           idempotencyKey,
           rootRunId: chain.rootRunId,
           depth: chain.depth,
@@ -1578,7 +1586,7 @@ export function createBroker({
         targetMpId: ownerMpId,
         tenantId,
         capabilityTokenId: identity.tokenId,
-        args: envelope.args,
+        args: publicArgs(envelope),
         idempotencyKey,
         rootRunId: chain.rootRunId,
         depth: chain.depth,
@@ -1645,8 +1653,7 @@ export function createBroker({
     }
     const bytes = utf16Units(JSON.stringify(envelope.args || {}));
     const holder = currentQueueOwner();
-    const partition = ownQueuedRows().filter((row) => row.sourceMpId === sourceMpId);
-    if (partition.length >= QUEUE_MAX_ENTRIES || partition.reduce((sum, row) => sum + row.bytes, 0) + bytes > QUEUE_MAX_BYTES) {
+    if (queueCapacity(ownQueuedRows(), { sourceMpId, bytes }).full) {
       throw err('Offline_QueueFull', `the queue for mp '${sourceMpId}' is full; '${envelope.activity}' was not sent`, { retryable: false });
     }
     const owner = ownerStamp(holder, envelope);
@@ -1868,7 +1875,7 @@ export function createBroker({
     return {
       id: row.id,
       activity: row.envelope.activity,
-      input: JSON.parse(JSON.stringify(row.envelope.args ?? {})),
+      input: JSON.parse(JSON.stringify(publicArgs(row.envelope) ?? {})),
       key: row.envelope.idempotencyKey,
       reason: running ? 'sending' : (row.unsettled?.reason || 'unconfirmed'),
       heldAt: Number.isFinite(row.unsettled?.at) ? row.unsettled.at : row.queuedAt,
@@ -2025,18 +2032,27 @@ export function createBroker({
     return run.runId;
   }
 
+  function durableWrite(sourceMpId, envelope) {
+    if (hostApiLevel < 28 || !envelope.activity) return false;
+    const [target, activity] = splitQualified(envelope.activity);
+    const entry = mps.get(target);
+    return target === sourceMpId && entry?.firstParty === true && entry.manifest.activities?.[activity]?.durable === true;
+  }
+
   async function enqueueOffline(sourceMpId, envelope, { held = false } = {}) {
-    const bytes = utf16Units(JSON.stringify(envelope.args || envelope.payload || {}));
+    const durable = durableWrite(sourceMpId, envelope);
+    const serialized = JSON.stringify(envelope.args || envelope.payload || {});
+    const bytes = durable ? new TextEncoder().encode(serialized).byteLength : utf16Units(serialized);
     const holder = currentQueueOwner();
     await queueStore.ready?.();
-    const partition = ownQueuedRows().filter((row) => row.sourceMpId === sourceMpId);
-    const partitionBytes = partition.reduce((sum, row) => sum + row.bytes, 0);
-    if (partition.length >= QUEUE_MAX_ENTRIES || partitionBytes + bytes > QUEUE_MAX_BYTES) {
-      throw err('Offline_QueueFull', `offline queue full for mp '${sourceMpId}' (${partition.length} entries)`, { retryable: false });
-    }
     const owner = ownerStamp(holder, envelope);
+    const capacity = queueCapacity(ownQueuedRows(), { sourceMpId, envelope, bytes, owner, durable });
+    if (capacity.full) {
+      if (durable) throw err('Offline_QueueFull', 'Connect to save more equipment changes', { retryable: false });
+      throw err('Offline_QueueFull', `offline queue full for mp '${sourceMpId}' (${capacity.entries} entries)`, { retryable: false });
+    }
     try {
-      return await queueStore.push({ sourceMpId, envelope, bytes, owner, ...(held ? { held } : {}) });
+      return await queueStore.push({ sourceMpId, envelope, bytes, owner, ...(durable ? { durable } : {}), ...(held ? { held } : {}) });
     } catch (cause) {
       if (cause?.name !== 'QueueNotKept') throw cause;
       throw err('Offline_QueueFull', `offline queue for mp '${sourceMpId}' could not be kept on this device`, { retryable: false, cause });
@@ -2148,7 +2164,7 @@ export function createBroker({
     for (const [, rows] of bySource) {
       rows.sort((a, b) => a.seq - b.seq);
       for (const row of rows) {
-        if (typeof row.subject === 'string' || row.refused || discardingRows.has(row.id)) continue;
+        if ((!row.durable && typeof row.subject === 'string') || row.refused || discardingRows.has(row.id)) continue;
         if (queueStore.isHeld?.(row)) break;
         if (!queueStore.all().some((queued) => queued.seq === row.seq)) { unsettled.delete(row.id); continue; }
         const envelope = row.envelope;
@@ -2158,7 +2174,7 @@ export function createBroker({
         if (refusedBefore) {
           outcome = refusedBefore;
         } else {
-          const aged = now() - row.queuedAt >= QUEUE_TTL_MS;
+          const aged = !row.durable && now() - row.queuedAt >= QUEUE_TTL_MS;
           const files = aged ? carriesFiles(row) : false;
           // An aged row stays queued until its Mini Program registers and a later drain can tell whether it carries files.
           if (files === null) {
@@ -2201,7 +2217,7 @@ export function createBroker({
           results.push(outcome);
         }
         // Later rows of the same MP stay queued too: a clock-out never goes before its clock-in.
-        if (!outcome.ok && !refusedForGood(outcome.error)) {
+        if (!outcome.ok && (row.durable || !refusedForGood(outcome.error))) {
           await queueStore.noteAttempt?.(row.seq);
           const throttle = throttleOf(outcome.error);
           if (neverReachedServer(outcome.error)) noteResendFailure(envelope?.idempotencyKey);
@@ -2438,6 +2454,10 @@ export function createBroker({
         bytesBySource[row.sourceMpId] = (bytesBySource[row.sourceMpId] || 0) + (row.bytes || 0);
       }
       return {
+        ...(rows.some((row) => row.durable) ? {
+          durable: queueCapacity(rows, { durable: true, owner: currentQueueOwner() || rows.find((row) => row.durable).owner,
+            envelope: rows.find((row) => row.durable).envelope })
+        } : {}),
         total: rows.length,
         bySource,
         bytesBySource,
@@ -2492,7 +2512,7 @@ export function createBroker({
           return {
             id: row.id,
             activity: row.envelope.activity,
-            args: JSON.parse(JSON.stringify(row.envelope.args ?? {})),
+            args: JSON.parse(JSON.stringify(publicArgs(row.envelope) ?? {})),
             queuedAt: row.queuedAt,
             attempts,
             state,
@@ -2633,7 +2653,7 @@ export function createBroker({
         await outcomes.ready();
         if (typeof id !== 'string' || !id || retired) return answer(false);
         const row = ownQueuedRows().find((queued) => queued.id === id && queued.sourceMpId === sourceMpId);
-        if (!row || !row.envelope?.activity || typeof row.subject === 'string') return answer(false);
+        if (!row || row.durable || !row.envelope?.activity || typeof row.subject === 'string') return answer(false);
         const key = row.envelope.idempotencyKey;
         const request = { sourceMpId: row.sourceMpId, activity: row.envelope.activity, idempotencyKey: key };
         // A write whose send native holds is discarded by claiming it, cancelling the transfer, then removing it; only the claim lets a held row go.

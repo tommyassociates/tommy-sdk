@@ -348,6 +348,10 @@ agentVisibilityReason?: AgentVisibilityReason
  * Schema for a Tommy Mini Program manifest. Authored as YAML (manifest.yml); this JSON Schema validates the parsed object. Every contract is a JSON Schema so AI-authored Mini Programs are first-class.
  */
 export interface TommyMiniProgramManifest {
+/**
+ * Minimum host API level required by this Mini Program.
+ */
+minHostApi?: number
 subjectCapabilities?: {
 client_access?: {
 version: 1
@@ -526,6 +530,10 @@ naturalKeyField?: string
  * If true, the invocation can be queued offline and replayed on reconnect.
  */
 offlineReplayable: boolean
+/**
+ * Keep a queued client-key server write until successful replay, including attached files.
+ */
+durable?: boolean
 /**
  * A queued write of this activity that the server refuses when it is replayed is kept (with its idempotency key and the refusal) and shown to the person, instead of being dropped from the queue. Requires `offlineReplayable: true`: only a queued write is refused later. Host API level 20; inert on older hosts.
  */
