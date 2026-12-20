@@ -2029,7 +2029,7 @@ export function createBroker({
   }
 
   function durableWrite(sourceMpId, envelope) {
-    if (hostApiLevel < 25 || !envelope.activity) return false;
+    if (hostApiLevel < 28 || !envelope.activity) return false;
     const [target, activity] = splitQualified(envelope.activity);
     const entry = mps.get(target);
     return target === sourceMpId && entry?.firstParty === true && entry.manifest.activities?.[activity]?.durable === true;

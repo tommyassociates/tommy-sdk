@@ -18,7 +18,7 @@ it.each(['custody_event', 'fault_report'])('restores %s with broker provenance a
     const issuer = createFakeIssuer({ now });
     const capabilityToken = await issuer.issue('assets', '1.0.0', 'team-A', [], 'equipment');
     const queue = createDurableQueue({ storage, now, held: new Set() });
-    const broker = createBroker({ hostApiLevel: 25, capabilityService: issuer, online, now, serverInvoke,
+    const broker = createBroker({ hostApiLevel: 28, capabilityService: issuer, online, now, serverInvoke,
       offlineQueue: queue, replayEnvelope: async (envelope) => ({ ...envelope, capabilityToken }) });
     broker.registerMp({
       id: 'assets', version: '1.0.0', publisher: { type: 'first_party' },
