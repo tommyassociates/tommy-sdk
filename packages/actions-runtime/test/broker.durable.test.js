@@ -11,7 +11,7 @@ function fakeStorage() {
   };
 }
 
-async function setup(hostApiLevel = 25) {
+async function setup(hostApiLevel = 28) {
   const storage = fakeStorage();
   let clock = 1;
   const now = () => clock;
@@ -52,7 +52,7 @@ describe('equipment queue admission', () => {
   });
 
   it('preserves the normal expiry on older hosts', async () => {
-    const { send, restart } = await setup(24);
+    const { send, restart } = await setup(27);
     await send();
     expect(restart().all()).toHaveLength(0);
   });

@@ -100,10 +100,14 @@ function argsHaveSecret(value, depth = 0) {
   return Object.entries(value).some(([name, item]) => SECRET_INPUT_NAMES.has(String(name).toLowerCase()) || argsHaveSecret(item, depth + 1));
 }
 
+// A shared tablet keeps its ticket and inspection answers only in the private
+// queue envelope. The next user can see delivery state, never the previous input.
+const kioskCustody = 'time-clock.equipment_custody';
+const publicArgs = envelope => envelope.activity === kioskCustody ? {} : envelope.args;
 const RESTORE_CONTEXT_ALWAYS = new Set(['team.update_member']);
 // Only on a durable-queue drain: the server reads restoreContext as 'this write waited' and honours its captured time.
 const RESTORE_CONTEXT_ON_DRAIN = new Set([
-  'time-clock.record_attendance', 'time-clock.record_booking_clock', 'assets.custody_event', 'assets.fault_report',
+  'time-clock.record_attendance', 'time-clock.record_booking_clock', kioskCustody, 'assets.custody_event', 'assets.fault_report',
 ]);
 const wantsRestoreContext = (envelope) => RESTORE_CONTEXT_ALWAYS.has(envelope.activity)
   || (RESTORE_CONTEXT_ON_DRAIN.has(envelope.activity) && envelope.restoreDrain === true);
@@ -1497,7 +1501,7 @@ export function createBroker({
           targetMpId: ownerMpId,
           tenantId,
           capabilityTokenId: identity.tokenId,
-          args: envelope.args,
+          args: publicArgs(envelope),
           idempotencyKey,
           rootRunId: chain.rootRunId,
           depth: chain.depth,
@@ -1582,7 +1586,7 @@ export function createBroker({
         targetMpId: ownerMpId,
         tenantId,
         capabilityTokenId: identity.tokenId,
-        args: envelope.args,
+        args: publicArgs(envelope),
         idempotencyKey,
         rootRunId: chain.rootRunId,
         depth: chain.depth,
@@ -1871,7 +1875,7 @@ export function createBroker({
     return {
       id: row.id,
       activity: row.envelope.activity,
-      input: JSON.parse(JSON.stringify(row.envelope.args ?? {})),
+      input: JSON.parse(JSON.stringify(publicArgs(row.envelope) ?? {})),
       key: row.envelope.idempotencyKey,
       reason: running ? 'sending' : (row.unsettled?.reason || 'unconfirmed'),
       heldAt: Number.isFinite(row.unsettled?.at) ? row.unsettled.at : row.queuedAt,
@@ -2029,7 +2033,7 @@ export function createBroker({
   }
 
   function durableWrite(sourceMpId, envelope) {
-    if (hostApiLevel < 25 || !envelope.activity) return false;
+    if (hostApiLevel < 28 || !envelope.activity) return false;
     const [target, activity] = splitQualified(envelope.activity);
     const entry = mps.get(target);
     return target === sourceMpId && entry?.firstParty === true && entry.manifest.activities?.[activity]?.durable === true;
@@ -2508,7 +2512,7 @@ export function createBroker({
           return {
             id: row.id,
             activity: row.envelope.activity,
-            args: JSON.parse(JSON.stringify(row.envelope.args ?? {})),
+            args: JSON.parse(JSON.stringify(publicArgs(row.envelope) ?? {})),
             queuedAt: row.queuedAt,
             attempts,
             state,
