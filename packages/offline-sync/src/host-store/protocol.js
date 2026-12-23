@@ -162,7 +162,8 @@ export function validateOpen(input) {
     || !storeNameValid(input.storeName)
     || !['authored', 'cache', 'ordinary_chat_fragments'].includes(input.policy)
     || !integer(input.schemaVersion) || input.schemaVersion < 1
-    || !closed(input.limits, ['maxRows', 'maxAgeMs', 'maxBytes'], ['evict', 'domainMaxBytes'])
+    || !closed(input.limits, ['maxRows', 'maxAgeMs', 'maxBytes'], ['evict', 'domainMaxBytes', 'writeTimes'])
+    || (input.limits.writeTimes !== undefined && input.limits.writeTimes !== false)
     || !integer(input.limits.maxRows) || input.limits.maxRows < 1
     || !['maxAgeMs', 'maxBytes'].every((key) => input.limits[key] === null || integer(input.limits[key]))
     || (input.limits.evict !== undefined && !['none', 'lru'].includes(input.limits.evict))
@@ -172,6 +173,8 @@ export function validateOpen(input) {
   // Eviction is a cache policy: drafts, outbox and other authored rows are never evicted.
   const evict = input.limits.evict || 'none';
   if (evict === 'lru' && input.policy !== 'cache') throw storageError('unserializable');
+  // Only authored rows can be kept without a time of writing: a cache ages and evicts by it.
+  if (input.limits.writeTimes === false && input.policy !== 'authored') throw storageError('unserializable');
   if ((input.limits.domainMaxBytes ?? null) !== null && (evict !== 'lru' || !input.storeName.includes('.'))) throw storageError('unserializable');
   if (input.preserveCacheIndexes !== undefined && (input.preserveCacheIndexes !== true
     || input.policy !== 'cache' || input.identity?.mpId !== HOST_DATA_MP_ID)) throw storageError('unserializable');
@@ -218,7 +221,7 @@ export function validateOpen(input) {
     carryInIndex: carryInIndex?.slice(), scopedCarryInIndexes, sparseIndexes, sparseCarryInIndexes,
     lookupIndexes: Object.fromEntries(Object.entries(lookupIndexes).filter(([, fields]) => fields.length === 1)),
     compoundLookupIndexes: Object.fromEntries(Object.entries(lookupIndexes).filter(([, fields]) => fields.length > 1)),
-    membershipIndexes, evict, domainMaxBytes: input.limits.domainMaxBytes ?? null };
+    membershipIndexes, evict, domainMaxBytes: input.limits.domainMaxBytes ?? null, writeTimes: input.limits.writeTimes !== false };
 }
 export function validateRead(input) {
   if (!closed(input, ['handle', 'expectedEpoch'], ['keys', 'afterKey', 'limit', 'metadataOnly', 'includeAged', 'includeExpiry', 'wholeReadLimits'])

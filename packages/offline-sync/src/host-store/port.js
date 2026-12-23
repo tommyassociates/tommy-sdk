@@ -495,13 +495,15 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
     store.bytes -= metadata.bytes;
     if (metadata.dirty) store.dirtyCount = Math.max(0, (store.dirtyCount || 0) - 1);
   }
+  // A store declared without write times keeps no clock reading on itself or its rows.
+  const stamp = (store) => (store?.noWriteTimes ? 0 : now());
   async function writeRow(tx, store, generation, { key, value, json }, old, { syncedAt } = {}) {
     const [owner, namespace] = store.key;
     // A key written again after removal never takes a revision it held.
     const revision = next(Math.max(old?.revision || 0, store.revision || 0));
     const valueBytes = bytes(json);
     const wireBytes = bytes({ key, value, revision, bytes: valueBytes });
-    const updatedAt = now();
+    const updatedAt = stamp(store);
     const dirty = !!value._dirty;
     const dates = {};
     for (const family of DERIVED_INDEXES) {
@@ -843,7 +845,8 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
           }
         } else if (!migration) Object.assign(store, { domainMaxBytes: declared.domainMaxBytes, label, domain: declared.domain });
         if (!migration && extra && Object.keys(extra).length) await ensurePreservedIndexes(tx, store, extra);
-        store.touchedAt = now();
+        if (identity.writeTimes === false) store.noWriteTimes = true; else delete store.noWriteTimes;
+        store.touchedAt = stamp(store);
         await cacheCapacity(tx, store, store.bytes);
         await tx.put('stores', store);
         return { epoch: owner.epoch, generation: store.generation, storeRevision: store.revision, migration };
@@ -1047,7 +1050,7 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
           const retainedPreserved = preservedCurrent(store);
           bumpIndexedRevision(store);
           if (retainedPreserved) store.preservedIndexRevision = store.revision;
-          store.touchedAt = now();
+          store.touchedAt = stamp(store);
           if (input.syncedAt !== undefined) store.syncedAt = input.syncedAt;
           await tx.put('stores', store);
           return { ok: true, epoch: handle.epoch, storeRevision: store.revision, ...(evicted.length ? { evicted } : {}) };
@@ -1116,7 +1119,7 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
         await migrationCapacity(tx, target, store.migration.bytes, handle.options.limits.maxBytes);
         await tx.deletePrefix('rows', [owner, namespace, store.generation]);
         const done = { ...store, generation, schemaVersion: store.migration.to, indexes: target.indexes, rowCount: store.migration.rowCount,
-          bytes: store.migration.bytes, dirtyCount: store.migration.dirtyCount, revision: next(store.revision), migration: null, touchedAt: now(),
+          bytes: store.migration.bytes, dirtyCount: store.migration.dirtyCount, revision: next(store.revision), migration: null, touchedAt: stamp(store),
           ...(store.policy === 'authored' ? {} : { fingerprint: handle.options.cacheFingerprint }),
           ...(handle.options.schemaFingerprint != null ? { schemaFingerprint: handle.options.schemaFingerprint } : {}),
           evict: target.evict, domainMaxBytes: target.domainMaxBytes, preservedIndexes,
@@ -1186,7 +1189,7 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
             for (const metadata of rows) await discard(tx, store, metadata);
             if (rows.length) {
               store.revision = next(store.revision);
-              store.touchedAt = now();
+              store.touchedAt = stamp(store);
               await tx.put('stores', store);
             }
             return rows.map((metadata) => metadata.id);
@@ -1195,14 +1198,14 @@ export function createHostStorePort({ database, backend = 'indexeddb', now = () 
             const keys = [];
             await scanMetadata(tx, store, (metadata) => { keys.push(metadata.id); });
             await tx.deletePrefix('rows', [owner, namespace]);
-            await tx.put('stores', { ...store, migration: null, revision: next(store.revision), rowCount: 0, bytes: 0, dirtyCount: 0, touchedAt: now() });
+            await tx.put('stores', { ...store, migration: null, revision: next(store.revision), rowCount: 0, bytes: 0, dirtyCount: 0, touchedAt: stamp(store) });
             return keys;
           }
           const doomed = [];
           await scanMetadata(tx, store, (metadata) => { if (!metadata.dirty) doomed.push(metadata); });
           for (const metadata of doomed) await discard(tx, store, metadata);
           store.revision = next(store.revision);
-          store.touchedAt = now();
+          store.touchedAt = stamp(store);
           await tx.put('stores', store);
           return doomed.map((metadata) => metadata.id);
         });
