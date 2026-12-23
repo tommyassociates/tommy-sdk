@@ -143,6 +143,20 @@
       "sensitivity": "high"
     },
     {
+      "scope": "read:reporting_lines",
+      "category": "team",
+      "title": "Read who reports to whom",
+      "description": "View each team member's managers and main manager, the people who report to the viewer, and the list of people who still need a main manager. The host serves a person only to a viewer who may see them.",
+      "sensitivity": "medium"
+    },
+    {
+      "scope": "read:job_details",
+      "category": "team",
+      "title": "Read job details",
+      "description": "View team members' job details by date (job title, contract type, start date, probation end and the team's own job fields) and the job fields the team can record. Job details never change pay. The host serves them only to a viewer who may see them.",
+      "sensitivity": "high"
+    },
+    {
       "scope": "write:timesheets",
       "category": "timesheets",
       "title": "Write timesheets",
