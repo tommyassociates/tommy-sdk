@@ -171,6 +171,20 @@
       "sensitivity": "medium"
     },
     {
+      "scope": "read:skill_levels",
+      "category": "team",
+      "title": "Read skill levels",
+      "description": "View team members' skill levels with their history and notes, what each role and location needs, who meets it, and the skills set-up. The host serves a person's levels only to a viewer who may see them.",
+      "sensitivity": "high"
+    },
+    {
+      "scope": "write:skill_levels",
+      "category": "team",
+      "title": "Change skill levels",
+      "description": "Set, suggest and answer skill levels, attach photos to them, and change the skills set-up, needs and roster rules. The server decides who may change each one.",
+      "sensitivity": "high"
+    },
+    {
       "scope": "write:timesheets",
       "category": "timesheets",
       "title": "Write timesheets",
