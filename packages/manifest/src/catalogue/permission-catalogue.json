@@ -157,6 +157,20 @@
       "sensitivity": "high"
     },
     {
+      "scope": "read:staff_records",
+      "category": "team",
+      "title": "Read staff records",
+      "description": "View the staff records the viewer may see, section by section: personal details, job, pay, emergency contacts, team fields and changes waiting for a decision, with the team's job titles and departments. The host serves each section only to a viewer who holds its right, and the server records who opened another person's emergency contacts.",
+      "sensitivity": "high"
+    },
+    {
+      "scope": "read:org_chart",
+      "category": "team",
+      "title": "Read the org chart",
+      "description": "View the team's chart of who reports to whom, the staff directory and the list of gaps in the chart. Never a private detail of a person. The host serves them only to a viewer who may see the org chart.",
+      "sensitivity": "medium"
+    },
+    {
       "scope": "write:timesheets",
       "category": "timesheets",
       "title": "Write timesheets",
