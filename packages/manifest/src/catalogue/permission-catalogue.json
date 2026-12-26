@@ -171,6 +171,13 @@
       "sensitivity": "medium"
     },
     {
+      "scope": "read:positions",
+      "category": "team",
+      "title": "Read positions",
+      "description": "View the positions a team plans, at the places the viewer may see: their hours and seats, who holds them, which are vacant and who they report to, and the positions the viewer holds. It is a plan and carries no pay. The host serves them only to a viewer who may see positions.",
+      "sensitivity": "medium"
+    },
+    {
       "scope": "read:skill_levels",
       "category": "team",
       "title": "Read skill levels",
