@@ -161,3 +161,71 @@ describe('an ask joining a queued batched method read', () => {
     shown.data.dispose();
   });
 });
+
+describe('work asked while its account was off screen', () => {
+  const account = () => {
+    let shown = false;
+    const scheduler = heldScheduler();
+    const store = createDataStore({ name: 'plans', backend: createMemoryStoreBackend(), indexes: { id: 'id' } });
+    const data = createDataService({
+      resolve: () => ({ store, decl: { keyPath: 'id', indexes: { id: 'id' } } }), principal: { id: 'p1' }, foreground: () => shown, scheduler,
+    });
+    data.source('plans', {
+      fetch: async () => [{ id: '1' }],
+      push: async () => ({}),
+      methods: {
+        client: { params: { client: { type: 'id' } }, fetch: async () => ({ rows: [{ id: '1' }], more: false }) },
+        byIds: { params: { ids: { type: 'ids', max: 10 } }, batch: 'ids', fetch: async ({ ids }) => ids.map((id) => ({ id })) },
+      },
+    });
+    return { data, scheduler, show(value = true) { shown = value; data.foregroundChanged(); } };
+  };
+  const visible = { mode: 'visible', priority: 'high' };
+
+  it.each([
+    ['a whole read', 'plans'],
+    ['a method read', { collection: 'plans', method: 'client', params: { client: '1' } }],
+    ['a batched lookup', { collection: 'plans', method: 'byIds', params: { ids: ['1'] } }],
+  ])('gives %s the rank it was asked at once the account shows', async (_name, target) => {
+    const { data, scheduler, show } = account();
+    const read = data.refresh(target, visible);
+    await vi.waitFor(() => expect(scheduler.held).toHaveLength(1));
+    const { job } = scheduler.held[0];
+    expect([job.visible, job.priority]).toEqual([false, 3]);
+    data.foregroundChanged();
+    expect(scheduler.raises).toEqual([]);
+    show();
+    show();
+    expect(scheduler.raises).toEqual([{ key: job.key, visible: true, priority: 1 }]);
+    await scheduler.run();
+    await read;
+  });
+
+  it('gives a joined read the best rank any of its askers named', async () => {
+    const { data, scheduler, show } = account();
+    const warm = data.refresh('plans', { mode: 'silent', priority: 'normal' });
+    const seen = data.refresh('plans', visible);
+    expect(scheduler.held).toHaveLength(1);
+    show();
+    expect(scheduler.raises).toEqual([{ key: scheduler.held[0].job.key, visible: true, priority: 1 }]);
+    await scheduler.run();
+    await Promise.all([warm, seen]);
+  });
+
+  it('raises a waiting save, and nothing that has already settled', async () => {
+    const { data, scheduler, show } = account();
+    const saved = data.mutate('plans', { op: 'put', record: { id: '2' } }, { wait: true });
+    saved.catch(() => {});
+    await vi.waitFor(() => expect(scheduler.held).toHaveLength(1));
+    const { job } = scheduler.held[0];
+    show();
+    expect(scheduler.raises).toEqual([{ key: job.key, visible: false, priority: 1 }]);
+    await scheduler.run();
+    show(false);
+    const read = data.refresh('plans', visible);
+    await scheduler.run();
+    await read;
+    show();
+    expect(scheduler.raises).toHaveLength(1);
+  });
+});

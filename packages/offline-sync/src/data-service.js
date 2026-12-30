@@ -10,7 +10,7 @@ export const DATA_STATES = Object.freeze(['fresh', 'stale', 'refreshing', 'offli
 // Writes go in the collection's turn, never on the store `local()` answers.
 const WRITE_METHODS = new Set(['put', 'delete', 'deleteMany', 'markRow', 'markSynced', 'reconcile', 'patchSynced', 'replaceSynced']);
 export const DATA_SERVICE_SYNC_METHODS = Object.freeze([
-  'writer', 'watch', 'subscribe', 'source', 'sends', 'hasSource', 'pending', 'fence', 'status', 'statuses', 'methodStatuses', 'onStatusChange', 'idle', 'dispose',
+  'writer', 'watch', 'subscribe', 'source', 'sends', 'hasSource', 'pending', 'fence', 'status', 'statuses', 'methodStatuses', 'onStatusChange', 'foregroundChanged', 'idle', 'dispose',
 ]);
 const PRIORITIES = { visible: 0, high: 1, normal: 2, background: 3 };
 export const DEFAULT_STALE_AFTER_MS = 5 * 60000;
@@ -434,6 +434,19 @@ export function createDataService({
   const laned = (label) => (lane === null ? label : `${lane}|${label}`);
   const lanedKey = (kind, rest) => (lane === null ? `${kind}:${rest}` : `${kind}:${lane}:${rest}`);
   const inForeground = (collection) => { try { return foreground(collection) !== false; } catch (_) { return true; } };
+  const askedRanks = new Map();
+  const outranks = (a, b) => (a.visible !== b.visible ? a.visible : a.priority < b.priority);
+  // Off screen a job runs at background rank; the rank it was asked at returns with its account.
+  function standingFor(collection, key, asked) {
+    if (inForeground(collection)) return asked;
+    const known = askedRanks.get(key);
+    if (!known || outranks(asked, known.asked)) askedRanks.set(key, { collection, asked });
+    return { priority: PRIORITIES.background, visible: false };
+  }
+  function raiseJob(collection, key, asked) {
+    if (!inForeground(collection)) { standingFor(collection, key, asked); return false; }
+    try { return scheduler.raise?.(key, asked) === true; } catch (_) { return false; }
+  }
   const cadenceFactor = (collection) => {
     if (inForeground(collection)) return 1;
     let factor = 1;
@@ -845,13 +858,14 @@ export function createDataService({
       try {
         while (entry.changes.length && !entry.discarded) {
           const change = entry.changes[0];
+          const pushKey = lanedKey('push', `${entry.id}:${change.seq}`);
           let sent = false;
           try {
             // eslint-disable-next-line no-await-in-loop
             // A write: the scheduler never gives up its ownership before it settles.
-            await scheduler.request({
-              key: lanedKey('push', `${entry.id}:${change.seq}`), target: `push:${laned(entry.label)}`, budgetKey, kind: 'write',
-              priority: inForeground(entry.collection) ? PRIORITIES.high : PRIORITIES.background, visible: false,
+            await Promise.resolve(scheduler.request({
+              key: pushKey, target: `push:${laned(entry.label)}`, budgetKey, kind: 'write',
+              ...standingFor(entry.collection, pushKey, { priority: PRIORITIES.high, visible: false }),
               // Never sent, or sent again, once fenced or disposed.
               valid: () => !disposed && !entry.discarded,
               run: async () => {
@@ -881,7 +895,7 @@ export function createDataService({
                 sent = true;
                 await settleSent(entry, change);
               },
-            });
+            })).finally(() => askedRanks.delete(pushKey));
           } catch (error) {
             if (!sent && entry.discarded) {
               entry.changes.forEach((queued) => queued.reject(error));
@@ -1844,22 +1858,22 @@ export function createDataService({
           throw reported;
         }
       };
-      const standing = inForeground(name)
-        ? { priority: PRIORITIES[priority] ?? PRIORITIES.normal, visible: mode === 'visible' }
-        : { priority: PRIORITIES.background, visible: false };
+      const asked = { priority: PRIORITIES[priority] ?? PRIORITIES.normal, visible: mode === 'visible' };
+      const standing = inForeground(name) ? asked : { priority: PRIORITIES.background, visible: false };
+      const jobKey = (key) => lanedKey('data', `${label}:${wanted.method}:${key}`);
       const askRank = standing.priority - (standing.visible ? PRIORITIES.background + 1 : 0);
       const job = (key, work, attempts, isCurrent = null, visibleDemand = null) => Promise.resolve(scheduler.request({
-        key: lanedKey('data', `${label}:${wanted.method}:${key}`),
+        key: jobKey(key),
         target: laned(label),
         budgetKey: spec.budgetKey || budgetKey,
         reason,
-        ...standing,
+        ...standingFor(name, jobKey(key), asked),
         ...(visibleDemand ? { visibleDemand } : {}),
         ...(spec.gate === true ? { gate: true } : {}),
         // Never run, or run again, once this service is disposed or its reads paused.
         valid: () => !disposed && cadenceFactor(name) !== Infinity && (!isCurrent || isCurrent()),
         run: attempts.run(work),
-      })).catch((error) => { throw failed(error, isCurrent); }).finally(() => attempts.settled());
+      })).catch((error) => { throw failed(error, isCurrent); }).finally(() => { askedRanks.delete(jobKey(key)); attempts.settled(); });
       if (!batchParam) {
         if (fresh(group.state.syncedAt) && group.state.state === 'fresh') return Promise.resolve();
         const held = methodRefusals.get(groupKey);
@@ -1873,18 +1887,14 @@ export function createDataService({
         const addAsker = (askers) => {
           if (stillWanted) askers.wanted.add(stillWanted);
           else askers.always = true;
-          if (!standing.visible) return;
+          if (!asked.visible) return;
           if (stillWanted || visibleWhile) {
             askers.visible.add(() => (!stillWanted || stillWanted()) && (!visibleWhile || visibleWhile()));
           } else askers.alwaysVisible = true;
         };
         const join = (flying) => {
           addAsker(flying.askers);
-          if ((!flying.begun || standing.visible) && inForeground(name) && typeof scheduler.raise === 'function') {
-            try {
-              if (scheduler.raise(lanedKey('data', `${label}:${wanted.method}:${flying.seq}`), standing)) flying.rank = Math.min(flying.rank, askRank);
-            } catch (_) { /* the read keeps its rank */ }
-          }
+          if ((!flying.begun || asked.visible) && raiseJob(name, jobKey(flying.seq), asked)) flying.rank = Math.min(flying.rank, askRank);
           return flying.attempts.answer(flying.promise);
         };
         if (!fromNow && group.state.flight && at - group.state.flight.at < METHOD_SHARE_MS) return join(group.state.flight);
@@ -1921,9 +1931,9 @@ export function createDataService({
           askers: { always: false, wanted: new Set(), alwaysVisible: false, visible: new Set() },
         };
         addAsker(flight.askers);
-        const asked = (callbacks) => [...callbacks].some((asker) => { try { return !!asker(); } catch (_) { return false; } });
-        const stillAsked = () => flight.askers.always || asked(flight.askers.wanted);
-        const visibleDemand = () => flight.askers.alwaysVisible || asked(flight.askers.visible);
+        const anyAsks = (callbacks) => [...callbacks].some((asker) => { try { return !!asker(); } catch (_) { return false; } });
+        const stillAsked = () => flight.askers.always || anyAsks(flight.askers.wanted);
+        const visibleDemand = () => flight.askers.alwaysVisible || anyAsks(flight.askers.visible);
         group.state.flightSeq = flight.seq;
         group.state.flight = flight;
         const afterDeadline = () => flight.settled && flight.deadlineRetry;
@@ -2003,12 +2013,9 @@ export function createDataService({
       });
       if (!waits.size) return Promise.resolve(ANSWERED_FRESH);
       const answers = [...waits].map((batch) => batch.attempts.answer(batch.promise));
-      if (inForeground(name) && typeof scheduler.raise === 'function') {
-        waits.forEach((batch) => {
-          if (batch.begun || started.includes(batch)) return;
-          try { scheduler.raise(lanedKey('data', `${label}:${wanted.method}:${batch.key}`), standing); } catch (_) { /* the batch keeps its rank */ }
-        });
-      }
+      waits.forEach((batch) => {
+        if (!batch.begun && !started.includes(batch)) raiseJob(name, jobKey(batch.key), asked);
+      });
       started.forEach((batch) => {
         job(batch.key, (isCurrent, helpers) => {
           batch.begun = true;
@@ -2049,6 +2056,7 @@ export function createDataService({
     if (wanted.query) checkQuery(wanted.query);
     const spec = sources.get(name) || decl?.source;
     const key = targetKey({ ...wanted, collection: name });
+    const rank = { priority: PRIORITIES[priority] ?? PRIORITIES.normal, visible: mode === 'visible' };
     const { state, release } = targetStates.acquire(key);
     const settle = (promise) => {
       const answer = mode === 'visible' && !statusOnly ? promise : promise.then(() => service.status(target), () => service.status(target));
@@ -2100,9 +2108,7 @@ export function createDataService({
         let woken = false;
         try { woken = scheduler.retryNow(state.flightJobKey) === true; } catch (_) { woken = false; }
         if (woken) {
-          if (inForeground(name) && typeof scheduler.raise === 'function') {
-            try { scheduler.raise(state.flightJobKey, { visible: mode === 'visible', priority: PRIORITIES[priority] ?? PRIORITIES.normal }); } catch (_) { /* the read keeps its rank */ }
-          }
+          raiseJob(name, state.flightJobKey, rank);
           if (state.flightAskers) {
             if (stillWanted) state.flightAskers.wanted.add(stillWanted);
             else state.flightAskers.always = true;
@@ -2111,9 +2117,7 @@ export function createDataService({
         }
       }
       if (state.flight && state.flightForm === form && (!full || state.flightFull) && !fromNow) {
-        if (state.flightJobKey && inForeground(name) && typeof scheduler.raise === 'function') {
-          try { scheduler.raise(state.flightJobKey, { visible: mode === 'visible', priority: PRIORITIES[priority] ?? PRIORITIES.normal }); } catch (_) { /* the read keeps its rank */ }
-        }
+        if (state.flightJobKey) raiseJob(name, state.flightJobKey, rank);
         if (state.flightAskers) {
           if (stillWanted) state.flightAskers.wanted.add(stillWanted);
           else state.flightAskers.always = true;
@@ -2222,9 +2226,7 @@ export function createDataService({
       state.flightAskers = askers;
       state.flight = scheduler.request({
         key: state.flightJobKey, target: laned(label), budgetKey: spec.budgetKey || budgetKey, reason,
-        ...(inForeground(name)
-          ? { priority: PRIORITIES[priority] ?? PRIORITIES.normal, visible: mode === 'visible' }
-          : { priority: PRIORITIES.background, visible: false }),
+        ...standingFor(name, state.flightJobKey, rank),
         whole: true,
         ...(wholeRead && spec.read?.continueAfterVisibleDeadline === true ? { continueAfterVisibleDeadline: true } : {}),
         ...(spec.gate === true ? { gate: true } : {}),
@@ -2253,6 +2255,7 @@ export function createDataService({
         throw error;
       }).finally(() => {
         attempts.settled();
+        askedRanks.delete(state.flightJobKey);
         if (state.attempts === attempts) state.attempts = null;
         state.flight = null; state.flightJobKey = null; state.flightAskers = null; state.flightForm = null; state.flightFull = false; state.flightWhole = false; emitStatus();
       });
@@ -2862,6 +2865,13 @@ export function createDataService({
       });
     },
     onStatusChange(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    foregroundChanged() {
+      [...askedRanks].forEach(([key, { collection, asked }]) => {
+        if (!inForeground(collection)) return;
+        askedRanks.delete(key);
+        raiseJob(collection, key, asked);
+      });
+    },
     idle() {
       return outbox.size === 0 && writes.size === 0 && turns.size === 0 && working === 0
         && ![...states.values()].some((state) => state.flight) && !methodsWorking();
@@ -2874,6 +2884,7 @@ export function createDataService({
       watchedStores.forEach((off) => { try { off?.(); } catch (_) { /* gone */ } });
       watchedStores.clear();
       listeners.clear();
+      askedRanks.clear();
       sources.clear();
       fenceGeneration += 1;
       outbox.forEach((entry) => {
