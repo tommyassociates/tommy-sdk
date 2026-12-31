@@ -103,7 +103,14 @@ function argsHaveSecret(value, depth = 0) {
 // A shared tablet keeps its ticket and inspection answers only in the private
 // queue envelope. The next user can see delivery state, never the previous input.
 const kioskCustody = 'time-clock.equipment_custody';
-const publicArgs = envelope => envelope.activity === kioskCustody ? {} : envelope.args;
+// Performance writes are immediate. Only the calling screen gets the content.
+// Keep the delivery state and key for duplicate suppression, never the note or reply.
+const performanceWrite = activity => typeof activity === 'string' && activity.startsWith('performance.');
+const publicArgs = envelope => envelope.activity === kioskCustody || performanceWrite(envelope.activity) ? {} : envelope.args;
+const recordedError = (activity, error) => ({
+  code: error.code,
+  message: performanceWrite(activity) ? 'Performance write failed' : error.message,
+});
 const RESTORE_CONTEXT_ALWAYS = new Set(['team.update_member']);
 // Only on a durable-queue drain: the server reads restoreContext as 'this write waited' and honours its captured time.
 const RESTORE_CONTEXT_ON_DRAIN = new Set([
@@ -1694,9 +1701,12 @@ export function createBroker({
         resendFailures.delete(idempotencyKey);
         const typedRefusal = typedRefusalOf(activityDef, result);
         noteOutcome(activityDef, envelope, idempotencyKey, typedRefusal ? 'refused' : 'succeeded', { rpcId: record.runId, refusal: typedRefusal }, outcomeScope);
-        await records.update(record.runId, { status: 'succeeded', result: result.result });
+        const privateWrite = performanceWrite(envelope.activity);
+        await records.update(record.runId, privateWrite ? { status: 'succeeded' } : { status: 'succeeded', result: result.result });
         if (processedKey) {
-          processedKeys.set(processedKey, final);
+          processedKeys.set(processedKey, privateWrite
+            ? { rpcId: record.runId, status: 'succeeded', resultRetained: false }
+            : final);
           // The broker cannot know inverse activities, so the MP names those whose recorded results this write invalidates.
           for (const staleActivity of activityDef.invalidatesIdempotency || []) {
             const qualified = `${ownerMpId}.${staleActivity}`;
@@ -1800,7 +1810,7 @@ export function createBroker({
     if (!envelope.restoreDrain) await settleAttachments(envelope, idempotencyKey, refused ? 'released' : 'unconfirmed');
     await records.update(record.runId, {
       status: 'dead_letter',
-      error: { code: lastError.code, message: lastError.message },
+      error: recordedError(envelope.activity, lastError),
       attempts: attempt,
     });
     throw err('ActivityFailed', `activity '${envelope.activity}' dead-lettered after ${attempt} attempt(s): ${lastError.message}`, {
@@ -1940,7 +1950,10 @@ export function createBroker({
       ...(view ? { view } : {}),
     } : undefined;
     try {
-      outcomes.record(scope.owner, envelope.activity, idempotencyKey, { state, rpcId: settled ? rpcId ?? null : null, refusal, request });
+      const keptRefusal = refusal && performanceWrite(envelope.activity)
+        ? { ...recordedError(envelope.activity, refusal), status: refusal.status }
+        : refusal;
+      outcomes.record(scope.owner, envelope.activity, idempotencyKey, { state, rpcId: settled ? rpcId ?? null : null, refusal: keptRefusal, request });
     } catch (_) { /* a record that cannot be kept never fails the write */ }
   }
 
@@ -2382,7 +2395,9 @@ export function createBroker({
 
     async replay(runId, { newIdempotencyKey } = {}) {
       const record = await records.get(runId);
-      if (!record || record.kind !== 'invoke') throw err('UnknownActivity', `run '${runId}' is not a replayable invoke`, { retryable: false });
+      if (!record || record.kind !== 'invoke' || performanceWrite(record.activityName)) {
+        throw err('UnknownActivity', `run '${runId}' is not a replayable invoke`, { retryable: false });
+      }
       return dispatchInvoke({
         sourceMpId: record.sourceMpId,
         restoreReplay: true,
